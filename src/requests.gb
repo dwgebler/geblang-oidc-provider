@@ -32,6 +32,20 @@ export class Step {
     }
 }
 
+/** What a device waiting for its user asks for. */
+export class DeviceRequest {
+    clients.Client client;
+    list<string> scopes;
+    /** The API the token is for, or null. */
+    ?string resource;
+
+    func DeviceRequest(clients.Client client, list<string> scopes, ?string resource) {
+        this.client = client;
+        this.scopes = scopes;
+        this.resource = resource;
+    }
+}
+
 /** A client's request that a user sign in, already checked. */
 export class AuthorizationRequest {
     clients.Client client;
@@ -75,15 +89,7 @@ export class AuthorizationRequest {
         if (errors.required(params, "code_challenge_method") != "S256" || !this.challenge.matchesRegex("^[A-Za-z0-9_-]{43}$")) {
             throw errors.OAuthError("invalid_request", "code_challenge must use the method S256");
         }
-        this.scopes = [];
-        for (scope in (errors.single(params, "scope") ?? "").split(" ")) {
-            if (offered.contains(scope) && client.scopes.contains(scope) && !this.scopes.contains(scope)) {
-                this.scopes.push(scope);
-            }
-        }
-        if (this.scopes.isEmpty()) {
-            throw errors.OAuthError("invalid_scope", "scope names nothing the client may ask for");
-        }
+        this.scopes = scopesOf(params, client, offered);
         this.resource = resourceOf(params, client);
         this.nonce = errors.single(params, "nonce");
         this.loginHint = errors.single(params, "login_hint");
@@ -118,6 +124,20 @@ export class AuthorizationRequest {
     func toDict(): dict<string, any> {
         return {"params": this._params, "createdAt": this.createdAt};
     }
+}
+
+/** The scopes a request names, without those the client may not have. At least one must be left. */
+export func scopesOf(dict<string, any> params, clients.Client client, list<string> offered): list<string> {
+    list<string> out = [];
+    for (scope in (errors.single(params, "scope") ?? "").split(" ")) {
+        if (offered.contains(scope) && client.scopes.contains(scope) && !out.contains(scope)) {
+            out.push(scope);
+        }
+    }
+    if (out.isEmpty()) {
+        throw errors.OAuthError("invalid_scope", "scope names nothing the client may ask for");
+    }
+    return out;
 }
 
 /** The one API a request names (RFC 8707), or null. */

@@ -67,6 +67,12 @@ class Wire implements transport.Transport {
         if (address == p.address("introspect")) {
             return answer(p.introspect(authorization, form));
         }
+        if (address == p.address("par")) {
+            return answer(p.push(authorization, form));
+        }
+        if (address == p.address("deviceAuthorization")) {
+            return answer(p.startDevice(authorization, form));
+        }
         return answer(p.token(authorization, form));
     }
 }
@@ -107,6 +113,7 @@ class FlowTest extends test.Test {
                     "redirectUris": [CALLBACK],
                     "grants": ["refresh_token"],
                 }),
+                clients.Client({"id": "tv", "authMethod": "none", "grants": [clients.DEVICE_GRANT]}),
                 clients.Client({
                     "id": "api",
                     "authMethod": "client_secret_basic",
@@ -878,6 +885,225 @@ class FlowTest extends test.Test {
             "401 invalid_client",
             this.outcome(this.site.introspect("", {"client_id": "other", "token": "x"}))
         );
+    }
+
+    /* ----- client credentials ----- */
+
+    @test
+    func aClientGetsATokenForItself(): void {
+        for (kind in ["jwt", "opaque"]) {
+            this.build({
+                "grants": ["client_credentials"],
+                "accessTokens": kind,
+                "scopes": ["openid", "admin", "email"],
+            });
+            let client = this.client().oauth;
+            let tokens = client.clientCredentials(["admin"], {}, API);
+            this.assertEquals(["admin"], tokens.scopes);
+            this.assertEquals(null, tokens.refreshToken);
+            this.assertEquals(null, tokens.idToken);
+            let api = this.client({"clientId": "api"}).oauth;
+            let access = bearer.IntrospectionVerifier(api, API).verify(tokens.accessToken);
+            this.assertEquals(
+                "app app admin",
+                "${access.subject} ${access.clientId} ${access.scopes.join(",")}"
+            );
+            client.revoke(tokens.accessToken);
+            this.assertEquals(null, api.introspect(tokens.accessToken));
+            this.assertEquals("email admin", this.own({}).body["scope"]);
+            this.assertEquals("admin", this.own({"scope": "openid admin unknown"}).body["scope"]);
+            this.assertEquals("400 invalid_scope", this.outcome(this.own({"scope": "openid"})));
+            this.assertEquals(
+                "400 invalid_target",
+                this.outcome(this.own({"resource": "https://other.example"}))
+            );
+            this.assertEquals(
+                "403 insufficient_scope",
+                this.userinfo(this.own({}).body["access_token"])
+            );
+        }
+        this.build({"grants": ["client_credentials"]});
+        this.assertEquals("email", this.own({}).body["scope"]);
+        this.assertEquals("400 invalid_scope", this.outcome(this.own({"scope": "admin"})));
+        this.build();
+        this.assertEquals("400 unauthorized_client", this.outcome(this.own({})));
+    }
+
+    func own(dict<string, any> form): provider.Reply {
+        form["grant_type"] = "client_credentials";
+        return this.site.token(this.basic(), form);
+    }
+
+    /* ----- pushed requests ----- */
+
+    @test
+    func aClientPushesItsRequest(): void {
+        let client = this.client({"pushedAuthorizationEndpoint": this.site.address("par")});
+        let start = client.begin();
+        this.assertEquals(["client_id", "request_uri"], this.query(start.url).keys().sorted());
+        let request = this.site.authorize(this.query(start.url));
+        let again = this.site.restore(
+            json.parse(json.stringify(request.toDict())) as dict<string, any>
+        );
+        let step = this.site.next(again, this.ada(), true);
+        this.assertEquals("ada", client.finish(start.flow, this.query(step.address)).subject);
+    }
+
+    @test
+    func pushedRequestsAreCheckedAndExpire(): void {
+        let push = func(dict<string, any> extra, string authorization): provider.Reply {
+            return this.site.push(authorization, this.params(extra));
+        };
+        this.assertEquals("401 invalid_client", this.outcome(push({}, "")));
+        this.assertEquals(
+            "400 invalid_request",
+            this.outcome(push({"redirect_uri": CALLBACK + "/x"}, this.basic()))
+        );
+        this.assertEquals(
+            "400 invalid_request",
+            this.outcome(push({"code_challenge": null}, this.basic()))
+        );
+        this.assertEquals(
+            "400 request_uri_not_supported",
+            this.outcome(push({"request_uri": "x"}, this.basic()))
+        );
+        let reply = push({"scope": "openid"}, this.basic());
+        this.assertEquals(201, reply.status);
+        let sent = {
+            "client_id": "app",
+            "request_uri": reply.body["request_uri"],
+            "scope": "openid email",
+            "state": "changed",
+        };
+        let request = this.site.authorize(sent);
+        this.assertEquals("s1 openid", "${request.state} ${request.scopes.join(",")}");
+        for (extra in [{"client_id": "other"}, {"request_uri": "${reply.body["request_uri"]}x"}]) {
+            this.assertThrowsOf(func(): void {
+                this.site.authorize({...sent, ...extra});
+            }, "OAuthError", "expired");
+        }
+        this.now += 90;
+        this.assertThrowsOf(func(): void {
+            this.site.authorize(sent);
+        }, "OAuthError", "expired");
+    }
+
+    @test
+    func pushedSecretsAreNotKept(): void {
+        this.build({"authMethod": "client_secret_post"});
+        this.assertEquals(201, this.site.push("", this.params({"client_secret": SECRET})).status);
+        this.assertFalse("${this.grants._tokens.values()}".contains(SECRET));
+    }
+
+    /* ----- devices ----- */
+
+    func forDevices(dict<string, any> extra = {}): oidc.Client {
+        extra["grants"] = [clients.DEVICE_GRANT, "refresh_token"];
+        this.build(extra);
+        return this.client();
+    }
+
+    func poll(string code, dict<string, any> extra = {}, ?string authorization = null): string {
+        return this.outcome(
+            this.site.token(authorization ?? this.basic(), {
+                "grant_type": clients.DEVICE_GRANT,
+                "device_code": code,
+                ...extra,
+            })
+        );
+    }
+
+    @test
+    func aUserSignsInOnADevice(): void {
+        let client = this.forDevices();
+        let device = client.oauth.beginDevice(["openid", "email", "admin"], API);
+        this.assertTrue(device.userCode.matchesRegex("^[B-Z]{4}-[B-Z]{4}$"));
+        this.assertEquals(
+            "https://id.example/device?user_code=" + device.userCode,
+            device.verificationUriComplete
+        );
+        this.assertEquals(null, client.oauth.pollDevice(device));
+        string typed = " " + device.userCode.lower().replace("-", " ");
+        let asked = this.site.device(typed) as requests.DeviceRequest;
+        this.assertEquals(
+            "app openid,email ${API}",
+            "${asked.client.id} ${asked.scopes.join(",")} ${asked.resource}"
+        );
+        this.assertTrue(this.site.approveDevice(typed, this.ada()));
+        this.assertEquals(null, this.site.device(typed));
+        this.assertFalse(this.site.approveDevice(typed, this.ada()));
+        this.assertFalse(this.site.denyDevice(typed));
+        let tokens = client.oauth.pollDevice(device) as oauth2.TokenSet;
+        this.assertEquals("ada", client.verifyIdToken(tokens.idToken as string)["sub"]);
+        let next = client.oauth.refresh(tokens.refreshToken as string);
+        this.assertEquals("400 invalid_grant", this.poll(device.deviceCode));
+        this.assertThrowsOf(func(): void {
+            client.oauth.refresh(next.refreshToken as string);
+        }, "ProviderError", "");
+    }
+
+    @test
+    func aUserRefusesADevice(): void {
+        let client = this.forDevices();
+        let device = client.oauth.beginDevice(["openid"]);
+        this.assertTrue(this.site.denyDevice(device.userCode));
+        this.assertFalse(this.site.approveDevice(device.userCode, this.ada()));
+        this.assertEquals("400 access_denied", this.poll(device.deviceCode));
+    }
+
+    @test
+    func deviceCodesAreBoundAndExpire(): void {
+        this.assertEquals(
+            "400 unauthorized_client",
+            this.outcome(this.site.startDevice(this.basic(), {"scope": "openid"}))
+        );
+        let client = this.forDevices();
+        this.assertEquals(
+            "400 invalid_scope",
+            this.outcome(this.site.startDevice(this.basic(), {"scope": "admin"}))
+        );
+        this.assertEquals(
+            "400 invalid_target",
+            this.outcome(
+                this.site.startDevice(this.basic(), {
+                    "scope": "openid",
+                    "resource": "https://other.example",
+                })
+            )
+        );
+        let device = client.oauth.beginDevice(["openid"]);
+        let late = client.oauth.beginDevice(["openid"]);
+        this.site.approveDevice(device.userCode, this.ada());
+        this.assertEquals(
+            "400 invalid_grant",
+            this.poll(device.deviceCode, {"client_id": "tv"}, "")
+        );
+        this.assertEquals("400 invalid_grant", this.poll(device.deviceCode + "x"));
+        this.assertEquals("400 invalid_target", this.poll(device.deviceCode, {"resource": API}));
+        this.assertEquals("400 authorization_pending", this.poll(late.deviceCode));
+        this.assertEquals(null, this.site.device("BCDF-GHJK"));
+        this.now += 600;
+        this.assertEquals("400 expired_token", this.poll(device.deviceCode));
+        this.assertEquals("400 expired_token", this.poll(late.deviceCode));
+        this.assertEquals(null, this.site.device(late.userCode));
+        this.assertFalse(this.site.approveDevice(late.userCode, this.ada()));
+    }
+
+    @test
+    func oneAnswerPerDevice(): void {
+        let client = this.forDevices();
+        let device = client.oauth.beginDevice(["openid"]);
+        list<any> waiting = [];
+        for (i in 1..8) {
+            waiting.push(async.run(func(): any {
+                return i % 2 == 0 ? this.site.approveDevice(device.userCode, this.ada()) : this.site.denyDevice(device.userCode);
+            }));
+        }
+        int answered = 0;
+        for (task in waiting) {
+            answered += async.await(task) == true ? 1 : 0;
+        }
+        this.assertEquals(1, answered);
     }
 
     @test

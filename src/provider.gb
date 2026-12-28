@@ -13,9 +13,20 @@ import geboidc.grants as grants;
 import geboidc.keys as keys;
 import geboidc.requests as requests;
 import json;
+import secrets;
+import store;
 import url;
 
 const int CODE_SECONDS = 60;
+const int PUSHED_SECONDS = 90;
+const string PUSHED_PREFIX = "urn:ietf:params:oauth:request_uri:";
+const int DEVICE_SECONDS = 600;
+/* How often a device may ask, in seconds. */
+const int DEVICE_INTERVAL = 5;
+/* No vowels, so no words, and nothing that looks like something else (RFC 8628 6.1). */
+const string USER_CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ";
+/* Old records are removed at most this often. */
+const int PURGE_SECONDS = 60;
 /* Used codes are kept this long after they expire, so that a late second use is still noticed. */
 const int KEEP_SECONDS = 3600;
 /* Only the provider decides these. */
@@ -45,6 +56,9 @@ const dict<string, string> PATHS = {
     "userinfo": "/oauth2/userinfo",
     "revoke": "/oauth2/revoke",
     "introspect": "/oauth2/introspect",
+    "par": "/oauth2/par",
+    "deviceAuthorization": "/oauth2/device_authorization",
+    "device": "/device",
 };
 
 /** What to send back to a client: `body` as JSON, with these headers. */
@@ -101,7 +115,8 @@ export func parseForm(string text): dict<string, any> {
  *   Return null for a user who no longer exists or may not sign in.
  * - `scopes`: what clients may be allowed to ask for. "openid" is always included.
  * - `paths`: where you serve `authorize`, `token`, `jwks`, `userinfo`,
- *   `revoke` and `introspect`, after the issuer.
+ *   `revoke`, `introspect`, `par`, `deviceAuthorization` and `device`, after
+ *   the issuer. Users type the last one, so keep it short.
  * - `accessTokenSeconds`, `idTokenSeconds`: how long they last. Default 600.
  * - `refreshTokenSeconds`: how long a refresh token may lie unused. Default 30 days.
  * - `transport`, `clock`: as in geblang-auth, for reading clients' keys and for tests.
@@ -119,6 +134,8 @@ export class Provider {
     int refreshTokenSeconds;
     callable clock;
     clientauth.ClientAuthenticator _authenticator;
+    /* Shared even by requests that copy everything else. */
+    store.Store _state;
 
     func Provider(dict<string, any> opts) {
         support.checkOptions("Provider", opts, [
@@ -189,11 +206,12 @@ export class Provider {
             1
         );
         this.clock = opts.contains("clock") ? support.clockOption("Provider", opts) : this.keys.clock;
+        this._state = store.Store();
         let self = this;
         this._authenticator = clientauth.ClientAuthenticator(
             func(string id): any { return self.client(id); },
             this.grants,
-            [this.issuer, this.address("token")],
+            [this.issuer, this.address("token"), this.address("par")],
             this.clock,
             transport.transportOption("Provider", opts)
         );
@@ -256,10 +274,12 @@ export class Provider {
             "userinfo_endpoint": this.address("userinfo"),
             "revocation_endpoint": this.address("revoke"),
             "introspection_endpoint": this.address("introspect"),
+            "pushed_authorization_request_endpoint": this.address("par"),
+            "device_authorization_endpoint": this.address("deviceAuthorization"),
             "scopes_supported": this.scopes.copy(),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
-            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "grant_types_supported": clients.GRANTS.copy(),
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": clients.AUTH_METHODS.copy(),
             "token_endpoint_auth_signing_alg_values_supported": signing.copy(),
@@ -284,7 +304,36 @@ export class Provider {
      * or posted form, as from `parseForm`. Throws `errors.OAuthError`.
      */
     func authorize(dict<string, any> params): requests.AuthorizationRequest {
-        return this._request(params, this.now());
+        ?string reference = errors.single(params, "request_uri");
+        if (reference == null || !reference.startsWith(PUSHED_PREFIX)) {
+            return this._request(params, this.now());
+        }
+        /* Nothing else in the address counts, because anyone could have added it. */
+        let found = this.grants.find("pushed", errors.hashOf("pushed", reference));
+        let pushed = found == null ? {} : json.parse(found["data"] as string) as dict<string, any>;
+        if (found == null || this.now() >= (found["expiresAt"] as int) || pushed["client_id"] != errors.required(params, "client_id")) {
+            throw errors.OAuthError("invalid_request_uri", "the request has expired; go back and try again");
+        }
+        return this._request(pushed, this.now());
+    }
+
+    /**
+     * Answers a POST to the pushed request endpoint (RFC 9126), where a client
+     * sends its request directly and gets a short reference for the browser.
+     */
+    func push(string authorization, dict<string, any> form): Reply {
+        return this._answer(authorization, form, func(clients.Client client): Reply {
+            dict<string, any> params = form.omit([
+                "client_secret",
+                "client_assertion",
+                "client_assertion_type",
+            ]);
+            params["client_id"] = client.id;
+            this._request(params, this.now());
+            string reference = PUSHED_PREFIX + support.randomToken();
+            this._save("pushed", reference, "", this.now() + PUSHED_SECONDS, params);
+            return Reply(201, {"request_uri": reference, "expires_in": PUSHED_SECONDS});
+        });
     }
 
     /** Rebuilds a request from its `toDict`, checking that the client still allows it. */
@@ -361,14 +410,7 @@ export class Provider {
         if (request.needsLogin(user, now)) {
             throw ValueError("approve: the user must sign in again first; see Provider.next");
         }
-        this.grants.purge(now - KEEP_SECONDS);
-        string grantId = support.randomToken(16);
-        this.grants.start({
-            "id": grantId,
-            "clientId": request.client.id,
-            "subject": user.subject,
-            "createdAt": now,
-        });
+        string grantId = this._startGrant(request.client.id, user.subject);
         string code = support.randomToken();
         this._save("code", code, grantId, now + CODE_SECONDS, {
             "clientId": request.client.id,
@@ -388,17 +430,37 @@ export class Provider {
         });
     }
 
+    func _startGrant(string clientId, string subject): string {
+        string id = support.randomToken(16);
+        this.grants.start({
+            "id": id,
+            "clientId": clientId,
+            "subject": subject,
+            "createdAt": this.now(),
+        });
+        return id;
+    }
+
     func _save(string kind, string value, string grantId, int expiresAt, dict<string, any> data): void {
-        bool saved = this.grants.save({
+        if (!this._trySave(kind, value, grantId, expiresAt, data)) {
+            throw RuntimeError("Provider: the ${kind} could not be saved");
+        }
+    }
+
+    /* False when the value is taken. */
+    func _trySave(string kind, string value, string grantId, int expiresAt, dict<string, any> data): bool {
+        int now = this.now();
+        let last = this._state.get("purgedAt");
+        if ((last == null || now - (last as int) >= PURGE_SECONDS) && this._state.compareAndSet("purgedAt", last, now)) {
+            this.grants.purge(now - KEEP_SECONDS);
+        }
+        return this.grants.save({
             "key": errors.hashOf(kind, value),
             "kind": kind,
             "grantId": grantId,
             "data": json.stringify(data),
             "expiresAt": expiresAt,
         });
-        if (!saved) {
-            throw RuntimeError("Provider: the ${kind} could not be saved");
-        }
     }
 
     /* ----- the token endpoint ----- */
@@ -410,13 +472,18 @@ export class Provider {
     func token(string authorization, dict<string, any> form): Reply {
         return this._answer(authorization, form, func(clients.Client client): Reply {
             string grant = errors.required(form, "grant_type");
-            if (!["authorization_code", "refresh_token"].contains(grant)) {
+            if (!clients.GRANTS.contains(grant)) {
                 throw errors.OAuthError("unsupported_grant_type", "that grant_type is not supported");
             }
             if (!client.grants.contains(grant)) {
                 throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
             }
-            return grant == "refresh_token" ? this._refresh(client, form) : this._exchangeCode(client, form);
+            return match (grant) {
+                case "refresh_token" => this._refresh(client, form);
+                case "client_credentials" => this._clientToken(client, form);
+                case clients.DEVICE_GRANT => this._pollDevice(client, form);
+                default => this._exchangeCode(client, form);
+            };
         });
     }
 
@@ -449,16 +516,153 @@ export class Provider {
             throw refused;
         }
         string grantId = found["grantId"] as string;
-        if (!this.grants.use(found["key"] as string)) {
-            /* Used before, so someone else may have it. Whatever came of it stops working. */
-            this.grants.end(grantId);
-            throw refused;
-        }
+        this._spend(found["key"] as string, grantId, refused);
         if (this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(grantId)) {
             throw refused;
         }
         checkResource(client, form, data);
         return this._issue(client, grantId, data, scopesIn(data));
+    }
+
+    /* If it was used before, someone else may have it. Whatever came of it stops working. */
+    func _spend(string key, string grantId, errors.OAuthError refused): void {
+        if (!this.grants.use(key)) {
+            this.grants.end(grantId);
+            throw refused;
+        }
+    }
+
+    /* A token for the client itself, with no user involved. */
+    func _clientToken(clients.Client client, dict<string, any> form): Reply {
+        list<string> scopes = this.scopes.filter(
+            func(string scope): bool { return client.scopes.contains(scope) && scope != "openid"; }
+        );
+        if (errors.single(form, "scope") != null) {
+            scopes = requests.scopesOf(form, client, scopes);
+        }
+        let data = {"subject": client.id, "resource": requests.resourceOf(form, client)};
+        return Reply(200, {
+            "access_token": this._accessToken(client, "", data, scopes, this.now()),
+            "token_type": "Bearer",
+            "expires_in": this.accessTokenSeconds,
+            "scope": scopes.join(" "),
+        });
+    }
+
+    /* ----- devices ----- */
+
+    /**
+     * Answers a POST to the device authorization endpoint (RFC 8628), from a
+     * device such as a television or a command line tool. Its user then opens
+     * the `device` page on another device and types the code.
+     */
+    func startDevice(string authorization, dict<string, any> form): Reply {
+        return this._answer(authorization, form, func(clients.Client client): Reply {
+            if (!client.grants.contains(clients.DEVICE_GRANT)) {
+                throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
+            }
+            string deviceCode = support.randomToken();
+            int expiresAt = this.now() + DEVICE_SECONDS;
+            dict<string, any> data = {
+                "clientId": client.id,
+                "scopes": requests.scopesOf(form, client, this.scopes),
+                "resource": requests.resourceOf(form, client),
+                "device": errors.hashOf("device", deviceCode),
+            };
+            this._save("device", deviceCode, "", expiresAt, data);
+            string userCode = newUserCode();
+            while (!this._trySave("user_code", userCode, "", expiresAt, data)) {
+                userCode = newUserCode();
+            }
+            string shown = userCode.substring(0, 4) + "-" + userCode.substring(4);
+            return Reply(200, {
+                "device_code": deviceCode,
+                "user_code": shown,
+                "verification_uri": this.address("device"),
+                "verification_uri_complete": this.address("device") + "?user_code=" + shown,
+                "expires_in": DEVICE_SECONDS,
+                "interval": DEVICE_INTERVAL,
+            });
+        });
+    }
+
+    /**
+     * What the device showing this code asks for, or null when the code is
+     * wrong, expired or already answered. Spaces, dashes and case do not matter.
+     */
+    func device(string userCode): ?requests.DeviceRequest {
+        let found = this._userCode(userCode);
+        if (found == null) {
+            return null;
+        }
+        let data = json.parse(found["data"] as string) as dict<string, any>;
+        let client = this.client(data["clientId"] as string);
+        return client == null ? null : requests.DeviceRequest(client, scopesIn(data), data["resource"] as ?string);
+    }
+
+    /**
+     * Signs `user` in on the device showing this code. Always ask them first,
+     * even if they agreed before: someone may have sent them the code. False
+     * when the code is no longer good.
+     */
+    func approveDevice(string userCode, requests.SignIn user): bool {
+        return this._answerDevice(userCode, user);
+    }
+
+    /** Refuses the device showing this code. False when the code is no longer good. */
+    func denyDevice(string userCode): bool {
+        return this._answerDevice(userCode, null);
+    }
+
+    func _answerDevice(string userCode, ?requests.SignIn user): bool {
+        let found = this._userCode(userCode);
+        if (found == null || !this.grants.use(found["key"] as string)) {
+            return false;
+        }
+        let data = json.parse(found["data"] as string) as dict<string, any>;
+        string grantId = user == null ? "" : this._startGrant(data["clientId"] as string, user.subject);
+        this._save("device_answer", data["device"] as string, grantId, found["expiresAt"] as int, user == null ? {} : {
+            "subject": user.subject,
+            "authTime": user.at,
+            "methods": user.methods,
+        });
+        return true;
+    }
+
+    func _userCode(string typed): ?dict<string, any> {
+        string code = typed.upper().replaceRegex("[^A-Z]", "");
+        let found = this.grants.find("user_code", errors.hashOf("user_code", code));
+        return found == null || (found["used"] as bool) || this.now() >= (found["expiresAt"] as int) ? null : found;
+    }
+
+    func _pollDevice(clients.Client client, dict<string, any> form): Reply {
+        string key = errors.hashOf("device", errors.required(form, "device_code"));
+        let found = this.grants.find("device", key);
+        let data = found == null ? {} : json.parse(found["data"] as string) as dict<string, any>;
+        let refused = errors.OAuthError("invalid_grant", "the device code is not valid");
+        if (found == null || data["clientId"] != client.id) {
+            throw refused;
+        }
+        let answer = this.grants.find("device_answer", errors.hashOf("device_answer", key));
+        if (answer != null && !(answer["grantId"] as string).isEmpty()) {
+            string grantId = answer["grantId"] as string;
+            checkResource(client, form, data);
+            this._spend(key, grantId, refused);
+            if (this.now() < (found["expiresAt"] as int)) {
+                for (name, value in json.parse(answer["data"] as string) as dict<string, any>) {
+                    data[name] = value;
+                }
+                data["nonce"] = null;
+                return this._issue(client, grantId, data, scopesIn(data));
+            }
+        }
+        if (this.now() >= (found["expiresAt"] as int)) {
+            throw errors.OAuthError("expired_token", "the device code has expired");
+        }
+        if (answer != null) {
+            throw errors.OAuthError("access_denied", "the user refused");
+        }
+        throw errors.OAuthError("authorization_pending", "the user has not answered yet");
     }
 
     func _refresh(clients.Client client, dict<string, any> form): Reply {
@@ -563,25 +767,27 @@ export class Provider {
             "scopes": scopes,
             "audience": audience,
             "issuedAt": now,
+            /* A client's own token comes from no user's approval. */
+            "user": !grantId.isEmpty(),
         });
         if (client.accessTokens == "opaque") {
             return id;
         }
-        return this.keys.sign(
-            {
-                "iss": this.issuer,
-                "sub": data["subject"],
-                "aud": audience,
-                "client_id": client.id,
-                "scope": scopes.join(" "),
-                "auth_time": data["authTime"],
-                "iat": now,
-                "exp": expiresAt,
-                /* A hash, because the value itself would be accepted as an opaque token. */
-                "jti": errors.hashOf("access", id),
-            },
-            "at+jwt"
-        );
+        dict<string, any> claims = {
+            "iss": this.issuer,
+            "sub": data["subject"],
+            "aud": audience,
+            "client_id": client.id,
+            "scope": scopes.join(" "),
+            "iat": now,
+            "exp": expiresAt,
+            /* A hash, because the value itself would be accepted as an opaque token. */
+            "jti": errors.hashOf("access", id),
+        };
+        if (data.contains("authTime")) {
+            claims["auth_time"] = data["authTime"];
+        }
+        return this.keys.sign(claims, "at+jwt");
     }
 
     func _idToken(clients.Client client, dict<string, any> data, dict<string, any> about, string accessToken, int now): string {
@@ -690,6 +896,9 @@ export class Provider {
 
     /* What the app says about the token's user now, or null when they may no longer sign in. */
     func _about(dict<string, any> data): any {
+        if (data["user"] == false) {
+            return {};
+        }
         return async.call(this.claims, data["subject"], scopesIn(data));
     }
 
@@ -719,7 +928,11 @@ export class Provider {
     /* What a usable access token stands for, with its `expiresAt`, or null. */
     func _active(string token): ?dict<string, any> {
         let found = this._accessRecord(token);
-        if (found == null || (found["used"] as bool) || this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(found["grantId"] as string)) {
+        if (found == null || (found["used"] as bool) || this.now() >= (found["expiresAt"] as int)) {
+            return null;
+        }
+        string grantId = found["grantId"] as string;
+        if (!grantId.isEmpty() && !this.grants.isLive(grantId)) {
             return null;
         }
         let data = json.parse(found["data"] as string) as dict<string, any>;
@@ -735,6 +948,15 @@ func bearerRefusal(int status, string code, string message): Reply {
     return Reply(status, {"error": code, "error_description": message}, {
         "WWW-Authenticate": "Bearer error=\"${code}\", error_description=\"${message}\"",
     });
+}
+
+func newUserCode(): string {
+    string out = "";
+    for (i in 1..8) {
+        int at = secrets.randomInt(0, USER_CODE_LETTERS.length() - 1);
+        out += USER_CODE_LETTERS.substring(at, at + 1);
+    }
+    return out;
 }
 
 func scopesIn(dict<string, any> data): list<string> {

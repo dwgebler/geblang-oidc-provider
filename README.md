@@ -13,7 +13,7 @@ no framework dependency. To sign in *with* a provider, use
 | `geboidc.grants` | Storage for codes and tokens |
 | `geboidc.errors` | Refused requests |
 
-**Status:** in development, not yet released. Sign-in, refresh, userinfo and revocation work, but there is no logout so far.
+**Status:** in development, not yet released. Everything but logout works. Clients must be registered by you.
 Needs Geblang 1.55.2 or later.
 
 ## Install
@@ -111,10 +111,48 @@ A client gets refresh tokens when its `grants` include both `"authorization_code
 with a new one. It lasts 30 days if unused; `refreshTokenSeconds` changes that. Using one twice ends the approval and every token
 from it, because someone else may have a copy. The user then has to sign in again.
 
+### Tokens for a client itself
+
+A service with `"client_credentials"` in its `grants` can get a token with no user involved. It covers all the client's scopes unless
+the request names fewer. Its `sub` is the client's ID, so **never give a client the same ID as a user.** An API can tell the two apart
+because `sub` and `client_id` are equal.
+
 ### Storage
 
 `MemoryGrantStore` is for development. To use a database, implement `GrantStore`; `use` must be a single conditional update, so that
 only one of several simultaneous requests can succeed.
+
+## Pushed requests
+
+Clients may send their sign-in request directly to the provider, so that the user's browser cannot change it. Serve
+`site.push(authorizationHeader, provider.parseForm(body))` for `POST` at `/oauth2/par`. `site.authorize` accepts the reference that the
+client then sends, for 90 seconds.
+
+## Sign-in on devices
+
+Televisions and command line tools show a short code, which the user types on their phone or computer. The client needs
+`"urn:ietf:params:oauth:grant-type:device_code"` in its `grants`; `clients.DEVICE_GRANT` is the same text.
+
+1. Serve `site.startDevice(authorizationHeader, provider.parseForm(body))` for `POST` at `/oauth2/device_authorization`.
+2. Serve a page at `/device` that asks for the code. The address may already contain it as `user_code`.
+3. Have the user sign in, then show them what they are about to allow:
+
+```gb
+let request = site.device(code);
+if (request == null) {
+    # Wrong, expired or already used. Ask for the code again.
+} else {
+    # Show request.client.name, request.scopes, request.resource and the code.
+}
+# When they answer:
+bool done = site.approveDevice(code, user);
+bool refused = site.denyDevice(code);
+```
+
+- **Always ask, even if they agreed before,** and tell them to continue only if the code is on a device in front of them. A common trick
+  is to send someone a code and hope they approve it.
+- Limit how often each user and address can try a code. Codes last 10 minutes.
+- Protect the page against CSRF, and forbid showing it in a frame.
 
 ## Userinfo, revocation and introspection
 

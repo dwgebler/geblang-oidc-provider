@@ -92,7 +92,10 @@ try {
   not be an email address. `sessionId` names this browser's session at your site and stays the same until the user signs out. Clients
   see only a hash of it. Without it, signing out cannot reach them.
 - For "login", have the user sign in even if they already are: the client asked for that. Then use the new sign-in time.
-- `consented` is whether this user agreed before to give this client `request.scopes` and `request.resource`. You store that.
+- `consented` is whether this user agreed before to give this client `request.scopes` and `request.resource`. You store that. Desktop and
+  mobile apps that return to `localhost` or to their own address scheme ask every time anyway, because another program on the device could
+  pretend to be them.
+- `site.next` also throws `errors.OAuthError`. Limit request bodies to about 64 KB in your framework; `parseForm` refuses more than 32 KB.
 - Protect the consent form against CSRF, and forbid showing it in a frame.
 
 ## The token endpoint
@@ -258,10 +261,12 @@ Pass it to the provider as `clients`.
 | `cacheSeconds` | 900 | How long a document is used before it is read again |
 | `transport` | `metadata.publicTransport()` | How documents are read |
 
-- **Anyone can be such a client.** Users are asked every time, even if they agreed before. Show them `clients.hostOf(request.client.id)`,
+- **Anyone can be such a client.** Users are asked every time, even if they agreed before, and errors are shown on your page rather than sent to
+  the client. Show them `clients.hostOf(request.client.id)`,
   because the client chose its own name.
 - **Warn them** when `request.client.canBeCopied(request.redirectUri)` is true and the client is not registered. The user then returns to a
   program on their own computer, and any program there could pretend to be this one.
+- Every endpoint that takes a `client_id` may read a stranger's address, which can take 5 seconds. Limit requests to all of them.
 - **Do not load the client's logo** in your page. The provider ignores it.
 - They can use codes and refresh tokens, but not devices, client credentials or shared secrets.
 - Strangers choose which addresses are read, so private networks are refused, redirects are not followed, and time and size are limited.

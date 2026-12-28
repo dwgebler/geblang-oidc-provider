@@ -127,9 +127,12 @@ export class ClientAuthenticator {
             string address = client.jwksUri;
             /* Kept apart, so that a stranger's address is never read as if you had chosen it. */
             string key = "${client.registered} ${address}";
-            if (!this._keySets.has(key) && this._keySets.keys().length() >= MAX_KEY_SETS) {
-                for (old in this._keySets.keys()) {
-                    this._keySets.delete(old);
+            if (!client.registered && !this._keySets.has(key)) {
+                let outside = this._keySets.keys().filter(
+                    func(any old): bool { return (old as string).startsWith("false "); }
+                );
+                if (outside.length() >= MAX_KEY_SETS) {
+                    this._keySets.delete(outside[0] as string);
                 }
             }
             let known = this._keySets.get(key) ?? this._keySets.getOrSet(key, jwks.KeySet(address, {

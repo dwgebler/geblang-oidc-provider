@@ -1386,4 +1386,42 @@ class FlowTest extends test.Test {
         this.assertEquals(200, send(approve(), "3"));
         this.assertEquals(1, fetches.get("n"));
     }
+
+    /* Another program could use the same address (RFC 8252 8.6). */
+    @test
+    func desktopAppsAreAskedAboutEveryTime(): void {
+        this.build({"authMethod": "none", "secret": null});
+        let user = requests.SignIn("ada", this.now + 1);
+        for (target, kind in {CALLBACK: "redirect", "http://localhost:4000/cb?x=1": "consent"}) {
+            let request = this.site.authorize(this.params({"redirect_uri": target}));
+            this.assertEquals(kind, this.site.next(request, user, true).kind);
+        }
+    }
+
+    @test
+    func requestsAreLimited(): void {
+        for (text in ["a=" + "x".repeat(32768), "&".repeat(101)]) {
+            try {
+                provider.parseForm(text);
+                this.assertEquals("refused", "accepted");
+            } catch (errors.OAuthError e) {
+                this.assertEquals(413, e.status);
+            }
+        }
+        this.assertEquals({"a": "1"}, provider.parseForm("a=1" + "&".repeat(100)));
+        let request = this.site.authorize(this.params({"junk": "x"}));
+        this.assertFalse((request.toDict()["params"] as dict<string, any>).contains("junk"));
+    }
+
+    /* A device's ID token names no session, and neither may the browser. */
+    @test
+    func withoutASessionLogoutAlwaysAsks(): void {
+        string token = this.site.keys.sign(
+            {"iss": ISSUER, "sub": "ada", "aud": "app", "exp": this.now + 60},
+            "JWT"
+        );
+        this.assertTrue(
+            this.site.logout({"id_token_hint": token}, requests.SignIn("ada", this.now)).confirm
+        );
+    }
 }

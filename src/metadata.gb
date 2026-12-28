@@ -54,6 +54,8 @@ export class MetadataClients implements clients.ClientStore {
     transport.Transport _carrier;
     callable _clock;
     store.Store _known;
+    /* When each was last asked for. */
+    store.Store _usedAt;
 
     func MetadataClients(dict<string, any> opts = {}) {
         support.checkOptions("MetadataClients", opts, [
@@ -89,6 +91,7 @@ export class MetadataClients implements clients.ClientStore {
         this._carrier = (opts["transport"] ?? null) == null ? publicTransport() : transport.transportOption("MetadataClients", opts);
         this._clock = support.clockOption("MetadataClients", opts);
         this._known = store.Store();
+        this._usedAt = store.Store();
     }
 
     /**
@@ -109,6 +112,9 @@ export class MetadataClients implements clients.ClientStore {
         }
         int now = (this._clock)() as int;
         let known = this._known.get(id) as ?dict<string, any>;
+        if (known != null) {
+            this._usedAt.set(id, now);
+        }
         if (known != null && now < (known["until"] as int)) {
             return clients.Client(known["client"] as dict<string, any>);
         }
@@ -132,14 +138,26 @@ export class MetadataClients implements clients.ClientStore {
 
     func _remember(string id, clients.Client client, int readAt, int until): void {
         if (!this._known.has(id)) {
-            let ids = this._known.keys();
-            if (ids.length() >= MAX_CACHED) {
-                for (old in ids) {
-                    this._known.delete(old);
-                }
-            }
+            this._makeRoom();
+            this._usedAt.set(id, readAt);
         }
         this._known.set(id, {"client": client.toDict(), "readAt": readAt, "until": until});
+    }
+
+    /* Forgets the client that has gone unused for longest. */
+    func _makeRoom(): void {
+        let ids = this._known.keys();
+        if (ids.length() < MAX_CACHED) {
+            return;
+        }
+        string oldest = ids[0] as string;
+        for (id in ids) {
+            if (((this._usedAt.get(id) ?? 0) as int) < ((this._usedAt.get(oldest) ?? 0) as int)) {
+                oldest = id as string;
+            }
+        }
+        this._known.delete(oldest);
+        this._usedAt.delete(oldest);
     }
 
     func _read(string id): clients.Client {

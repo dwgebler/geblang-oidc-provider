@@ -292,8 +292,45 @@ class MetadataTest extends test.Test {
             string id = "https://app.example.com/${i}";
             this.web.pages[id] = this.document({"client_id": id});
             known.find(id);
+            this.now += 1;
+            /* The first stays in use, so the second is the one to go. */
+            known.find("https://app.example.com/1");
         }
-        this.assertEquals(1, known._known.keys().length());
+        this.assertEquals(1000, known._known.keys().length());
+        this.assertTrue(known._known.has("https://app.example.com/1"));
+        this.assertFalse(known._known.has("https://app.example.com/2"));
+        this.assertTrue(known._known.has("https://app.example.com/1001"));
+    }
+
+    /* Otherwise anyone could make links to the provider that lead to a site of theirs. */
+    @test
+    func strangersGetNoAnswerTheUserDoesNotSee(): void {
+        this.web.pages[ID] = this.document({"redirect_uris": ["https://app.example.com/cb"]});
+        let site = this.site(this.known());
+        dict<string, any> params = {
+            "client_id": ID,
+            "redirect_uri": "https://app.example.com/cb",
+            "response_type": "code",
+            "scope": "openid",
+            "code_challenge": "a".repeat(43),
+            "code_challenge_method": "S256",
+            "prompt": "none",
+        };
+        let e = this.refusal(func(): void {
+            site.authorize({...params, "response_type": "token"});
+        });
+        this.assertEquals("unsupported_response_type ", "${e.code} ${e.redirect}");
+        let request = site.authorize(params);
+        this.assertEquals("login_required", this.refusal(func(): void {
+            site.next(request, null, false);
+        }).code);
+        let user = requests.SignIn("ada", this.now, [], "browser");
+        this.assertEquals("consent_required", this.refusal(func(): void {
+            site.next(request, user, true);
+        }).code);
+        this.assertTrue(
+            site.deny(request).startsWith("https://app.example.com/cb?error=access_denied")
+        );
     }
 
     @test

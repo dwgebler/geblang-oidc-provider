@@ -18,6 +18,8 @@ import secrets;
 import store;
 import url;
 
+const int MAX_FORM = 32768;
+const int MAX_PARAMETERS = 100;
 const int CODE_SECONDS = 60;
 const int PUSHED_SECONDS = 90;
 const string PUSHED_PREFIX = "urn:ietf:params:oauth:request_uri:";
@@ -83,8 +85,13 @@ export class Reply {
 /**
  * Reads a query string or a posted form into a dict. A parameter that
  * appears more than once becomes a list, which the provider then refuses.
+ * Throws `errors.OAuthError` for one that is far larger than any real request.
  */
 export func parseForm(string text): dict<string, any> {
+    /* The number of parts is counted first, because even splitting a hostile body is slow. */
+    if (text.length() > MAX_FORM || text.count("&") > MAX_PARAMETERS) {
+        throw errors.OAuthError("invalid_request", "the request is too large", 413);
+    }
     dict<string, any> out = {};
     for (part in text.split("&")) {
         if (part.isEmpty()) {
@@ -351,9 +358,15 @@ export class Provider {
                 "client_assertion_type",
             ]);
             params["client_id"] = client.id;
-            this._request(params, this.now());
+            let request = this._request(params, this.now());
             string reference = PUSHED_PREFIX + support.randomToken();
-            this._save("pushed", reference, "", this.now() + PUSHED_SECONDS, params);
+            this._save(
+                "pushed",
+                reference,
+                "",
+                this.now() + PUSHED_SECONDS,
+                request.toDict()["params"] as dict<string, any>
+            );
             return Reply(201, {"request_uri": reference, "expires_in": PUSHED_SECONDS});
         });
     }
@@ -391,6 +404,10 @@ export class Provider {
             }
             return request;
         } catch (errors.OAuthError e) {
+            if (!client.registered) {
+                /* Anyone can be such a client, so this would send visitors wherever a stranger likes. */
+                throw errors.OAuthError(e.code, e.message, e.status);
+            }
             let state = params["state"] ?? null;
             throw errors.OAuthError(e.code, e.message, e.status, this._failure(target, state instanceof string ? state as string : null, e.code, e.message));
         }
@@ -413,6 +430,9 @@ export class Provider {
      * - "login": have the user sign in, even if they are, then ask again.
      * - "consent": ask the user, then call `approve` or `deny`.
      * - "redirect": send the browser to `address`.
+     *
+     * Throws `errors.OAuthError` where a client you did not register would
+     * get an answer without the user seeing anything.
      */
     func next(requests.AuthorizationRequest request, ?requests.SignIn user, bool consented): requests.Step {
         bool silent = request.has("none");
@@ -423,8 +443,13 @@ export class Provider {
         if (request.needsLogin(user, this.now())) {
             return silent ? this._refusal(request, "login_required") : requests.Step("login");
         }
-        /* Nobody vouches for a client that is not registered, so its user is always asked. */
-        bool settled = request.client.skipConsent || (consented && request.client.registered);
+        /*
+         * Nobody vouches for a client that is not registered, and another
+         * program can pass itself off as a desktop app (RFC 8252 8.6). What
+         * the user agreed to before says nothing about those.
+         */
+        bool known = request.client.registered && !request.client.canBeCopied(request.redirectUri);
+        bool settled = request.client.skipConsent || (consented && known);
         if (!settled || request.has("consent")) {
             return silent ? this._refusal(request, "consent_required") : requests.Step("consent");
         }
@@ -432,6 +457,9 @@ export class Provider {
     }
 
     func _refusal(requests.AuthorizationRequest request, string code): requests.Step {
+        if (!request.client.registered) {
+            throw errors.OAuthError(code, "the user has to sign in or agree first");
+        }
         return requests.Step("redirect", this.deny(request, code));
     }
 
@@ -1043,7 +1071,7 @@ export class Provider {
             ?string state = errors.single(params, "state");
             redirect = state == null ? target : support.addQuery(target, {"state": state});
         }
-        bool theirs = user != null && about != null && about["sub"] == user.subject && (about["sid"] ?? "") == user.sessionId();
+        bool theirs = user != null && !user.sessionId().isEmpty() && about != null && about["sub"] == user.subject && (about["sid"] ?? "") == user.sessionId();
         return requests.LogoutRequest(client, redirect, user != null && !theirs);
     }
 

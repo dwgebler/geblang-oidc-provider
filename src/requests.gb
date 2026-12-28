@@ -2,6 +2,23 @@ module geboidc.requests;
 import geboidc.clients as clients;
 import geboidc.errors as errors;
 
+/* The parameters that count. Others are dropped, so that nobody can fill your storage with them. */
+const list<string> PARAMETERS = [
+    "response_type",
+    "response_mode",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "prompt",
+    "max_age",
+    "login_hint",
+    "id_token_hint",
+    "resource",
+];
 const list<string> PROMPTS = ["none", "login", "consent", "select_account"];
 
 /** Who is signed in to your site, when they last proved it, and how (RFC 8176 names such as "pwd" and "otp"). */
@@ -98,7 +115,7 @@ export class AuthorizationRequest {
         this.client = client;
         this.redirectUri = redirectUri;
         this.createdAt = createdAt;
-        this._params = params;
+        this._params = {name: params[name] for name in PARAMETERS if params.contains(name)};
         this.state = errors.single(params, "state");
         for (name in ["request", "request_uri", "registration"]) {
             if (errors.single(params, name) != null) {

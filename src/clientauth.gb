@@ -1,0 +1,166 @@
+module geboidc.clientauth;
+import bytes;
+import gebauth.errors as authErrors;
+import gebauth.jwks as jwks;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+import gebauth.transport as transport;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+import geboidc.grants as grants;
+import store;
+import url;
+
+const string ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const int LEEWAY = 60;
+/* Each assertion is remembered until it expires, so that it works once. */
+const int MAX_ASSERTION_SECONDS = 3600;
+
+func refused(): errors.OAuthError {
+    return errors.OAuthError("invalid_client", "the client could not be authenticated", 401);
+}
+
+/** Works out which client sent a request to the token endpoint, and makes it prove that. */
+export class ClientAuthenticator {
+    callable _find;
+    grants.GrantStore _grants;
+    list<string> _audiences;
+    callable _clock;
+    transport.Transport _carrier;
+    /* A KeySet per address. Requests that copy everything else still share a store. */
+    store.Store _keySets;
+
+    func ClientAuthenticator(callable find, grants.GrantStore grants, list<string> audiences, callable clock, transport.Transport carrier) {
+        this._find = find;
+        this._grants = grants;
+        this._audiences = audiences;
+        this._clock = clock;
+        this._carrier = carrier;
+        this._keySets = store.Store();
+    }
+
+    /** The client, or an `invalid_client` error. Clients must use the one method they are registered with. */
+    func identify(string authorization, dict<string, any> form): clients.Client {
+        ?string id = errors.single(form, "client_id");
+        ?string posted = errors.single(form, "client_secret");
+        ?string assertion = errors.single(form, "client_assertion");
+        bool basic = !authorization.isEmpty();
+        if ([basic, posted != null, assertion != null].filter(func(bool given): bool { return given; }).length() > 1) {
+            throw errors.OAuthError("invalid_request", "use one way to authenticate the client");
+        }
+        string method = "none";
+        string secret = "";
+        string named = id ?? "";
+        if (basic) {
+            method = "client_secret_basic";
+            let pair = basicPair(authorization);
+            named = pair[0];
+            secret = pair[1];
+        } else if (posted != null) {
+            method = "client_secret_post";
+            secret = posted;
+        } else if (assertion != null) {
+            method = "private_key_jwt";
+            if (errors.single(form, "client_assertion_type") != ASSERTION_TYPE) {
+                throw errors.OAuthError("invalid_request", "client_assertion_type is not supported");
+            }
+            named = subjectOf(assertion);
+        }
+        if (named.isEmpty() || (id != null && id != named)) {
+            throw refused();
+        }
+        let found = (this._find)(named) as ?clients.Client;
+        if (found == null || found.authMethod != method) {
+            throw refused();
+        }
+        if (method.startsWith("client_secret_") && !found.checkSecret(secret)) {
+            throw refused();
+        }
+        if (assertion != null) {
+            this._checkAssertion(found, assertion);
+        }
+        return found;
+    }
+
+    func _checkAssertion(clients.Client client, string assertion): void {
+        int now = (this._clock)() as int;
+        dict<string, any> claims = {};
+        string id = "";
+        int expiry = 0;
+        try {
+            claims = this._verify(client, assertion, {
+                "issuer": client.id,
+                "leewaySeconds": LEEWAY,
+                "now": now,
+            });
+            id = jwt.stringClaim(claims, "jti");
+            expiry = jwt.timeClaim(claims, "exp");
+        } catch (authErrors.AuthError e) {
+            throw refused();
+        }
+        let audience = claims["aud"] ?? null;
+        if (audience instanceof list && (audience as list<any>).length() == 1) {
+            audience = (audience as list<any>)[0];
+        }
+        /* One audience only: an assertion that also suits another server could be replayed by it. */
+        if (!(audience instanceof string) || !this._audiences.contains(audience as string) || expiry > now + MAX_ASSERTION_SECONDS) {
+            throw refused();
+        }
+        bool fresh = this._grants.save({
+            "key": errors.hashOf("assertion", client.id + "\n" + id),
+            "kind": "assertion",
+            "grantId": "",
+            "data": "{}",
+            "expiresAt": expiry + LEEWAY,
+        });
+        if (!fresh) {
+            throw refused();
+        }
+    }
+
+    func _verify(clients.Client client, string assertion, dict<string, any> checks): dict<string, any> {
+        if (client.jwks == null) {
+            string address = client.jwksUri;
+            let known = this._keySets.get(address) ?? this._keySets.getOrSet(address, jwks.KeySet(address, {"transport": this._carrier, "clock": this._clock}));
+            return (known as jwks.KeySet).verify(assertion, checks);
+        }
+        let head = jwt.header(assertion);
+        authErrors.AuthError last = authErrors.AuthError(
+            "unknown_key",
+            "no key matches the assertion"
+        );
+        for (key in jwt.candidates(client.jwks as dict<string, any>, head)) {
+            try {
+                return jwt.verifyWith(assertion, key, head["alg"] as string, checks);
+            } catch (authErrors.AuthError e) {
+                last = e;
+            }
+        }
+        throw last;
+    }
+}
+
+/* The id and secret in an `Authorization: Basic` value. Both are form-encoded first (RFC 6749 2.3.1). */
+func basicPair(string authorization): list<string> {
+    try {
+        if (authorization.lower().startsWith("basic ")) {
+            string text = bytes.fromBase64(authorization.substring(6).trim()).toString();
+            int colon = text.indexOf(":");
+            if (colon > 0) {
+                return [url.decode(text.substring(0, colon)), url.decode(text.substring(colon + 1))];
+            }
+        }
+    } catch (Error e) {
+        /* Not Base64, not text or not form-encoded. */
+    }
+    throw refused();
+}
+
+/* Who the assertion says it is from. Believed only once its signature has been checked with that client's key. */
+func subjectOf(string assertion): string {
+    list<string> parts = assertion.split(".");
+    ?bytes raw = parts.length() == 3 ? support.decodeBase64Url(parts[1]) : null;
+    let claims = raw != null && raw.isUtf8() ? support.parseObject(raw.toString()) : null;
+    let subject = claims == null ? null : claims["sub"] ?? null;
+    return subject instanceof string ? subject as string : "";
+}

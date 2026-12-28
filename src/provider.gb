@@ -1,8 +1,41 @@
 module geboidc.provider;
+import async;
+import bytes;
+import crypt;
 import gebauth.jwt as jwt;
 import gebauth.support as support;
+import gebauth.transport as transport;
+import geboidc.clientauth as clientauth;
 import geboidc.clients as clients;
+import geboidc.errors as errors;
+import geboidc.grants as grants;
 import geboidc.keys as keys;
+import geboidc.requests as requests;
+import json;
+import url;
+
+const int CODE_SECONDS = 60;
+/* Used codes are kept this long after they expire, so that a late second use is still noticed. */
+const int KEEP_SECONDS = 3600;
+/* Only the provider decides these. */
+const list<string> RESERVED_CLAIMS = [
+    "iss",
+    "sub",
+    "aud",
+    "azp",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "auth_time",
+    "nonce",
+    "at_hash",
+    "c_hash",
+    "amr",
+    "acr",
+    "sid",
+    "events",
+];
 
 const dict<string, string> PATHS = {
     "authorize": "/oauth2/authorize",
@@ -10,14 +43,62 @@ const dict<string, string> PATHS = {
     "jwks": "/oauth2/jwks",
 };
 
+/** What to send back from the token endpoint: `body` as JSON, with these headers. */
+export class Reply {
+    int status;
+    dict<string, string> headers;
+    dict<string, any> body;
+
+    func Reply(int status, dict<string, any> body, dict<string, string> headers = {}) {
+        this.status = status;
+        this.body = body;
+        this.headers = headers;
+        this.headers["Content-Type"] = "application/json";
+        this.headers["Cache-Control"] = "no-store";
+    }
+}
+
+/**
+ * Reads a query string or a posted form into a dict. A parameter that
+ * appears more than once becomes a list, which the provider then refuses.
+ */
+export func parseForm(string text): dict<string, any> {
+    dict<string, any> out = {};
+    for (part in text.split("&")) {
+        if (part.isEmpty()) {
+            continue;
+        }
+        int eq = part.indexOf("=");
+        try {
+            string name = url.decode(eq < 0 ? part : part.substring(0, eq));
+            string value = eq < 0 ? "" : url.decode(part.substring(eq + 1));
+            if (!out.contains(name)) {
+                out[name] = value;
+            } else if (out[name] instanceof list) {
+                (out[name] as list<any>).push(value);
+            } else {
+                out[name] = [out[name], value];
+            }
+        } catch (Error e) {
+            throw errors.OAuthError("invalid_request", "the request is not form-encoded");
+        }
+    }
+    return out;
+}
+
 /**
  * An OpenID Connect provider. Options:
  *
  * - `issuer`: its address, such as "https://id.example.com". Every token and
  *   client names it, so it cannot change later.
- * - `clients`: a `ClientStore`. `keys`: a `KeyRing`.
+ * - `clients`: a `ClientStore`. `keys`: a `KeyRing`. `grants`: a `GrantStore`.
+ * - `claims`: `func(string subject, list<string> scopes): ?dict`, what an ID
+ *   token says about a user, such as `email` when that scope was granted.
+ *   Return null for a user who no longer exists or may not sign in.
  * - `scopes`: what clients may be allowed to ask for. "openid" is always included.
  * - `paths`: where you serve `authorize`, `token` and `jwks`, after the issuer.
+ * - `accessTokenSeconds`, `idTokenSeconds`: how long they last. Default 600.
+ * - `transport`, `clock`: as in geblang-auth, for reading clients' keys and for tests.
  */
 export class Provider {
     string issuer;
@@ -25,9 +106,27 @@ export class Provider {
     keys.KeyRing keys;
     list<string> scopes;
     dict<string, string> paths;
+    grants.GrantStore grants;
+    callable claims;
+    int accessTokenSeconds;
+    int idTokenSeconds;
+    callable clock;
+    clientauth.ClientAuthenticator _authenticator;
 
     func Provider(dict<string, any> opts) {
-        support.checkOptions("Provider", opts, ["issuer", "clients", "keys", "scopes", "paths"]);
+        support.checkOptions("Provider", opts, [
+            "issuer",
+            "clients",
+            "keys",
+            "grants",
+            "claims",
+            "scopes",
+            "paths",
+            "accessTokenSeconds",
+            "idTokenSeconds",
+            "transport",
+            "clock",
+        ]);
         this.issuer = support.requireSecureUrl(
             "Provider: issuer",
             support.requiredOption("Provider", opts, "issuer")
@@ -62,6 +161,40 @@ export class Provider {
             }
             this.paths[name] = path;
         }
+        let records = opts["grants"] ?? null;
+        if (!(records instanceof grants.GrantStore)) {
+            throw ValueError("Provider: grants must be a GrantStore");
+        }
+        this.grants = records as grants.GrantStore;
+        let describe = opts["claims"] ?? null;
+        if (!(describe instanceof callable)) {
+            throw ValueError("Provider: claims must be a function");
+        }
+        this.claims = describe as callable;
+        this.accessTokenSeconds = this._lifetime(opts, "accessTokenSeconds");
+        this.idTokenSeconds = this._lifetime(opts, "idTokenSeconds");
+        this.clock = opts.contains("clock") ? support.clockOption("Provider", opts) : this.keys.clock;
+        let self = this;
+        this._authenticator = clientauth.ClientAuthenticator(
+            func(string id): any { return self.client(id); },
+            this.grants,
+            [this.issuer, this.address("token")],
+            this.clock,
+            transport.transportOption("Provider", opts)
+        );
+    }
+
+    /* A token must not outlive the key that signed it. */
+    func _lifetime(dict<string, any> opts, string name): int {
+        int seconds = support.intOption("Provider", opts, name, 600, 1);
+        if (seconds >= this.keys.retainSeconds) {
+            throw ValueError("Provider: ${name} must be less than the KeyRing's retainSeconds");
+        }
+        return seconds;
+    }
+
+    func now(): int {
+        return (this.clock)() as int;
     }
 
     /** The full address of an endpoint, such as "token". */
@@ -118,4 +251,271 @@ export class Provider {
             "request_uri_parameter_supported": false,
         };
     }
+
+    /* ----- the authorize endpoint ----- */
+
+    /**
+     * Checks a client's request that a user sign in. `params` holds the query
+     * or posted form, as from `parseForm`. Throws `errors.OAuthError`.
+     */
+    func authorize(dict<string, any> params): requests.AuthorizationRequest {
+        return this._request(params, this.now());
+    }
+
+    /** Rebuilds a request from its `toDict`, checking that the client still allows it. */
+    func restore(dict<string, any> saved): requests.AuthorizationRequest {
+        return this._request(saved["params"] as dict<string, any>, saved["createdAt"] as int);
+    }
+
+    func _request(dict<string, any> params, int createdAt): requests.AuthorizationRequest {
+        /* Until both of these are known to be good, no error may be sent to the address. */
+        let client = this.client(errors.required(params, "client_id"));
+        if (client == null) {
+            throw errors.OAuthError("invalid_client", "there is no such client");
+        }
+        string target = errors.required(params, "redirect_uri");
+        if (!client.allowsRedirect(target)) {
+            throw errors.OAuthError("invalid_request", "redirect_uri is not registered for this client");
+        }
+        try {
+            return requests.AuthorizationRequest(client, target, params, this.scopes, createdAt);
+        } catch (errors.OAuthError e) {
+            let state = params["state"] ?? null;
+            throw errors.OAuthError(e.code, e.message, e.status, this._failure(target, state instanceof string ? state as string : null, e.code, e.message));
+        }
+    }
+
+    func _failure(string target, ?string state, string code, string message): string {
+        return support.addQuery(target, {
+            "error": code,
+            "error_description": message,
+            "state": state == "" ? null : state,
+            "iss": this.issuer,
+        });
+    }
+
+    /**
+     * What to do next. `user` is who is signed in to your site, or null, and
+     * `consented` whether they agreed before to give this client these
+     * scopes and this resource. The answer's `kind` is one of:
+     *
+     * - "login": have the user sign in, even if they are, then ask again.
+     * - "consent": ask the user, then call `approve` or `deny`.
+     * - "redirect": send the browser to `address`.
+     */
+    func next(requests.AuthorizationRequest request, ?requests.SignIn user, bool consented): requests.Step {
+        bool silent = request.has("none");
+        if (request.needsLogin(user, this.now())) {
+            return silent ? this._refusal(request, "login_required") : requests.Step("login");
+        }
+        /* Nobody vouches for a client that is not registered, so its user is always asked. */
+        bool settled = request.client.skipConsent || (consented && request.client.registered);
+        if (!settled || request.has("consent")) {
+            return silent ? this._refusal(request, "consent_required") : requests.Step("consent");
+        }
+        return requests.Step("redirect", this.approve(request, user as requests.SignIn));
+    }
+
+    func _refusal(requests.AuthorizationRequest request, string code): requests.Step {
+        return requests.Step("redirect", this.deny(request, code));
+    }
+
+    /** The address to send a user to who refused. */
+    func deny(requests.AuthorizationRequest request, string code = "access_denied"): string {
+        return this._failure(
+            request.redirectUri,
+            request.state,
+            code,
+            "the request was not approved"
+        );
+    }
+
+    /** Gives the client a code for `user`, who has just agreed, and returns the address to send them to. */
+    func approve(requests.AuthorizationRequest request, requests.SignIn user): string {
+        int now = this.now();
+        if (request.needsLogin(user, now)) {
+            throw ValueError("approve: the user must sign in again first; see Provider.next");
+        }
+        this.grants.purge(now - KEEP_SECONDS);
+        string grantId = support.randomToken(16);
+        this.grants.start({
+            "id": grantId,
+            "clientId": request.client.id,
+            "subject": user.subject,
+            "createdAt": now,
+        });
+        string code = support.randomToken();
+        this._save("code", code, grantId, now + CODE_SECONDS, {
+            "clientId": request.client.id,
+            "redirectUri": request.redirectUri,
+            "challenge": request.challenge,
+            "nonce": request.nonce,
+            "scopes": request.scopes,
+            "resource": request.resource,
+            "subject": user.subject,
+            "authTime": user.at,
+            "methods": user.methods,
+        });
+        return support.addQuery(request.redirectUri, {
+            "code": code,
+            "state": request.state,
+            "iss": this.issuer,
+        });
+    }
+
+    func _save(string kind, string value, string grantId, int expiresAt, dict<string, any> data): void {
+        bool saved = this.grants.save({
+            "key": errors.hashOf(kind, value),
+            "kind": kind,
+            "grantId": grantId,
+            "data": json.stringify(data),
+            "expiresAt": expiresAt,
+        });
+        if (!saved) {
+            throw RuntimeError("Provider: the ${kind} could not be saved");
+        }
+    }
+
+    /* ----- the token endpoint ----- */
+
+    /**
+     * Answers a POST to the token endpoint. `authorization` is that header's
+     * value or an empty string, and `form` the body, as from `parseForm`.
+     */
+    func token(string authorization, dict<string, any> form): Reply {
+        try {
+            let client = this._authenticator.identify(authorization, form);
+            string grant = errors.required(form, "grant_type");
+            if (grant != "authorization_code") {
+                throw errors.OAuthError("unsupported_grant_type", "that grant_type is not supported");
+            }
+            if (!client.grants.contains(grant)) {
+                throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
+            }
+            return this._exchangeCode(client, form);
+        } catch (errors.OAuthError e) {
+            dict<string, string> headers = {};
+            if (e.status == 401) {
+                headers["WWW-Authenticate"] = "Basic realm=\"token\"";
+            }
+            return Reply(e.status, {"error": e.code, "error_description": e.message}, headers);
+        }
+    }
+
+    func _exchangeCode(clients.Client client, dict<string, any> form): Reply {
+        string code = errors.required(form, "code");
+        string target = errors.required(form, "redirect_uri");
+        string verifier = errors.required(form, "code_verifier");
+        let found = this.grants.find("code", errors.hashOf("code", code));
+        /* One answer for every reason, so that a stolen code reveals nothing. */
+        let refused = errors.OAuthError("invalid_grant", "the code is not valid");
+        if (found == null) {
+            throw refused;
+        }
+        let data = json.parse(found["data"] as string) as dict<string, any>;
+        string challenge = bytes.toBase64Url(support.sha256(verifier));
+        if (data["clientId"] != client.id || data["redirectUri"] != target || !verifier.matchesRegex("^[A-Za-z0-9._~-]{43,128}$") || !support.same(challenge, data["challenge"] as string)) {
+            throw refused;
+        }
+        string grantId = found["grantId"] as string;
+        if (!this.grants.use(found["key"] as string)) {
+            /* Used before, so someone else may have it. Whatever came of it stops working. */
+            this.grants.end(grantId);
+            throw refused;
+        }
+        if (this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(grantId)) {
+            throw refused;
+        }
+        ?string resource = requests.resourceOf(form, client);
+        if (resource != null && resource != data["resource"]) {
+            throw errors.OAuthError("invalid_target", "the user did not approve that resource");
+        }
+        return this._issue(client, grantId, data);
+    }
+
+    /* The answer with new tokens for an approval described by `data`. */
+    func _issue(clients.Client client, string grantId, dict<string, any> data): Reply {
+        string subject = data["subject"] as string;
+        list<string> scopes = [scope as string for scope in data["scopes"] as list<any>];
+        let about = async.call(this.claims, subject, scopes.copy());
+        if (about == null) {
+            throw errors.OAuthError("invalid_grant", "the user can no longer sign in");
+        }
+        int now = this.now();
+        string accessToken = this._accessToken(client, grantId, data, scopes, now);
+        dict<string, any> body = {
+            "access_token": accessToken,
+            "token_type": "Bearer",
+            "expires_in": this.accessTokenSeconds,
+            "scope": scopes.join(" "),
+        };
+        if (scopes.contains("openid")) {
+            body["id_token"] = this._idToken(
+                client,
+                data,
+                about as dict<string, any>,
+                accessToken,
+                now
+            );
+        }
+        return Reply(200, body);
+    }
+
+    func _accessToken(clients.Client client, string grantId, dict<string, any> data, list<string> scopes, int now): string {
+        /* Without a resource, the token is good only at this provider. */
+        string audience = (data["resource"] ?? this.issuer) as string;
+        int expiresAt = now + this.accessTokenSeconds;
+        string id = support.randomToken();
+        /* Saved for JWTs too, so that they can be looked up and revoked. */
+        this._save("access", id, grantId, expiresAt, {
+            "clientId": client.id,
+            "subject": data["subject"],
+            "scopes": scopes,
+            "audience": audience,
+            "issuedAt": now,
+        });
+        if (client.accessTokens == "opaque") {
+            return id;
+        }
+        return this.keys.sign(
+            {
+                "iss": this.issuer,
+                "sub": data["subject"],
+                "aud": audience,
+                "client_id": client.id,
+                "scope": scopes.join(" "),
+                "auth_time": data["authTime"],
+                "iat": now,
+                "exp": expiresAt,
+                /* A hash, because the value itself would be accepted as an opaque token. */
+                "jti": errors.hashOf("access", id),
+            },
+            "at+jwt"
+        );
+    }
+
+    func _idToken(clients.Client client, dict<string, any> data, dict<string, any> about, string accessToken, int now): string {
+        string alg = client.idTokenAlg.isEmpty() ? this.keys.algorithms[0] : client.idTokenAlg;
+        dict<string, any> claims = about.omit(RESERVED_CLAIMS);
+        claims["iss"] = this.issuer;
+        claims["sub"] = data["subject"];
+        claims["aud"] = client.id;
+        claims["iat"] = now;
+        claims["exp"] = now + this.idTokenSeconds;
+        claims["auth_time"] = data["authTime"];
+        claims["at_hash"] = halfHash(alg, accessToken);
+        if (data["nonce"] != null) {
+            claims["nonce"] = data["nonce"];
+        }
+        if (!(data["methods"] as list<any>).isEmpty()) {
+            claims["amr"] = data["methods"];
+        }
+        return this.keys.sign(claims, "JWT", alg);
+    }
+}
+
+/* OpenID Connect Core 3.1.3.6: the left half of a hash that matches the algorithm. */
+func halfHash(string alg, string value): string {
+    string hex = alg.endsWith("256") ? crypt.sha256(value) : (alg.endsWith("384") ? crypt.sha384(value) : crypt.sha512(value));
+    return bytes.toBase64Url(bytes.fromHex(hex.substring(0, hex.length() // 2)));
 }

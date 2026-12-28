@@ -1,0 +1,134 @@
+module geboidc.requests;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+
+const list<string> PROMPTS = ["none", "login", "consent", "select_account"];
+
+/** Who is signed in to your site, when they last proved it, and how (RFC 8176 names such as "pwd" and "otp"). */
+export class SignIn {
+    string subject;
+    int at;
+    list<string> methods;
+
+    /** `subject` is the user's permanent id. Every client sees it, so do not use an email address. */
+    func SignIn(string subject, int at, list<string> methods = []) {
+        if (!subject.matchesRegex("^[!-~]{1,255}$")) {
+            throw ValueError("SignIn: subject must be 1 to 255 printable ASCII characters without spaces");
+        }
+        this.subject = subject;
+        this.at = at;
+        this.methods = methods;
+    }
+}
+
+/** What to do next with an authorization request: "login", "consent" or "redirect", to `address`. */
+export class Step {
+    string kind;
+    string address;
+
+    func Step(string kind, string address = "") {
+        this.kind = kind;
+        this.address = address;
+    }
+}
+
+/** A client's request that a user sign in, already checked. */
+export class AuthorizationRequest {
+    clients.Client client;
+    string redirectUri;
+    ?string state;
+    ?string nonce;
+    string challenge;
+    /** Those the client may ask for. Others it asked for have been left out. */
+    list<string> scopes;
+    /** The API the token is for, or null. */
+    ?string resource;
+    list<string> prompts;
+    ?int maxAge;
+    /** Who the client expects, for filling in the login form. User input. */
+    ?string loginHint;
+    int createdAt;
+    /* As received, for `toDict`. */
+    dict<string, any> _params;
+
+    func AuthorizationRequest(clients.Client client, string redirectUri, dict<string, any> params, list<string> offered, int createdAt) {
+        this.client = client;
+        this.redirectUri = redirectUri;
+        this.createdAt = createdAt;
+        this._params = params;
+        this.state = errors.single(params, "state");
+        for (name in ["request", "request_uri", "registration"]) {
+            if (errors.single(params, name) != null) {
+                throw errors.OAuthError("${name}_not_supported", "${name} is not supported");
+            }
+        }
+        if (errors.required(params, "response_type") != "code") {
+            throw errors.OAuthError("unsupported_response_type", "response_type must be code");
+        }
+        if ((errors.single(params, "response_mode") ?? "query") != "query") {
+            throw errors.OAuthError("invalid_request", "response_mode must be query");
+        }
+        if (!client.grants.contains("authorization_code")) {
+            throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
+        }
+        this.challenge = errors.required(params, "code_challenge");
+        if (errors.required(params, "code_challenge_method") != "S256" || !this.challenge.matchesRegex("^[A-Za-z0-9_-]{43}$")) {
+            throw errors.OAuthError("invalid_request", "code_challenge must use the method S256");
+        }
+        this.scopes = [];
+        for (scope in (errors.single(params, "scope") ?? "").split(" ")) {
+            if (offered.contains(scope) && client.scopes.contains(scope) && !this.scopes.contains(scope)) {
+                this.scopes.push(scope);
+            }
+        }
+        if (this.scopes.isEmpty()) {
+            throw errors.OAuthError("invalid_scope", "scope names nothing the client may ask for");
+        }
+        this.resource = resourceOf(params, client);
+        this.nonce = errors.single(params, "nonce");
+        this.loginHint = errors.single(params, "login_hint");
+        this.prompts = [word for word in (errors.single(params, "prompt") ?? "").split(" ") if !word.isEmpty()];
+        if (this.prompts.any(func(string word): bool { return !PROMPTS.contains(word); }) || (this.has("none") && this.prompts.length() > 1)) {
+            throw errors.OAuthError("invalid_request", "prompt is not valid");
+        }
+        ?string age = errors.single(params, "max_age");
+        if (age != null && !age.matchesRegex("^[0-9]{1,9}$")) {
+            throw errors.OAuthError("invalid_request", "max_age must be a number of seconds");
+        }
+        this.maxAge = age == null ? null : age.toInt();
+    }
+
+    func has(string prompt): bool {
+        return this.prompts.contains(prompt);
+    }
+
+    /** Whether the user must sign in, again if need be, before this request can go on. */
+    func needsLogin(?SignIn user, int now): bool {
+        if (user == null) {
+            return true;
+        }
+        if (user.at >= this.createdAt) {
+            return false;
+        }
+        bool asked = this.has("login") || this.has("select_account");
+        return asked || (this.maxAge != null && now - user.at > (this.maxAge as int));
+    }
+
+    /** A JSON-safe form to keep on the server while the user signs in. `Provider.restore` checks it again. */
+    func toDict(): dict<string, any> {
+        return {"params": this._params, "createdAt": this.createdAt};
+    }
+}
+
+/** The one API a request names (RFC 8707), or null. */
+export func resourceOf(dict<string, any> params, clients.Client client): ?string {
+    let value = params["resource"] ?? null;
+    if (value instanceof list) {
+        throw errors.OAuthError("invalid_target", "a token can be for one resource only");
+    }
+    ?string resource = errors.single(params, "resource");
+    if (resource != null && !client.resources.contains(resource)) {
+        throw errors.OAuthError("invalid_target", "the client may not ask for that resource");
+    }
+    return resource;
+}

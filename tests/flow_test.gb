@@ -1,0 +1,672 @@
+import async;
+import bytes;
+import crypt;
+import gebauth.bearer as bearer;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import gebauth.transport as transport;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+import geboidc.grants as grants;
+import geboidc.keys as keys;
+import geboidc.provider as provider;
+import geboidc.requests as requests;
+import http;
+import json;
+import store;
+import test;
+
+const string ISSUER = "https://id.example";
+const string CALLBACK = "https://app.example/cb";
+const string API = "https://api.example";
+const string SECRET = "a-client-secret-that-is-long-enough-0123456789";
+const string VERIFIER = "a-code-verifier-that-is-long-enough-0123456789";
+const int START = 1800000000;
+
+/* Without the entries a test has set to null. */
+func present(dict<string, any> opts): dict<string, any> {
+    dict<string, any> out = {};
+    for (name, value in opts) {
+        if (value != null) {
+            out[name] = value;
+        }
+    }
+    return out;
+}
+
+/* Carries geblang-auth's requests straight to the provider, and serves clients' own keys. */
+class Wire implements transport.Transport {
+    any site = null;
+    dict<string, string> pages = {};
+    store.Store fetched = store.Store();
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        this.fetched.incr(address);
+        if (this.pages.contains(address)) {
+            return transport.HttpReply(200, this.pages[address]);
+        }
+        let p = this.site as provider.Provider;
+        if (address == ISSUER + "/.well-known/openid-configuration") {
+            return transport.HttpReply(200, json.stringify(p.metadata()));
+        }
+        if (address == p.address("jwks")) {
+            return transport.HttpReply(200, json.stringify(p.keys.jwks()));
+        }
+        let reply = p.token(headers["Authorization"] ?? "", provider.parseForm(body));
+        return transport.HttpReply(reply.status, json.stringify(reply.body));
+    }
+}
+
+class FlowTest extends test.Test {
+    int now = START;
+    Wire wire = Wire();
+    any users = {"ada": {"email": "ada@example.test", "email_verified": true}};
+    grants.MemoryGrantStore grants = grants.MemoryGrantStore();
+    any site = null;
+
+    func setUp(): void {
+        this.build();
+    }
+
+    func build(dict<string, any> client = {}, list<string> algorithms = ["RS256", "ES384", "EdDSA"]): provider.Provider {
+        dict<string, any> opts = {
+            "id": "app",
+            "authMethod": "client_secret_basic",
+            "secret": SECRET,
+            "redirectUris": [CALLBACK, "http://localhost/cb?x=1"],
+            "scopes": ["openid", "email"],
+            "resources": [API],
+        };
+        for (name, value in client) {
+            opts[name] = value;
+        }
+        let clock = func(): int { return this.now; };
+        this.site = provider.Provider({
+            "issuer": ISSUER,
+            "scopes": ["openid", "email", "admin"],
+            "clients": clients.ClientList([
+                clients.Client(present(opts)),
+                clients.Client({"id": "other", "authMethod": "none", "redirectUris": [CALLBACK]}),
+            ]),
+            "keys": keys.KeyRing({
+                "store": keys.MemoryKeyStore(),
+                "encryptionSecrets": [SECRET],
+                "algorithms": algorithms,
+                "clock": clock,
+            }),
+            "grants": this.grants,
+            "claims": func(string subject, list<string> scopes): any {
+                let found = this.users[subject] ?? null;
+                return found == null ? null : (scopes.contains("email") ? found : {});
+            },
+            "transport": this.wire,
+        });
+        this.wire.site = this.site;
+        return this.site;
+    }
+
+    func params(dict<string, any> extra = {}): dict<string, any> {
+        dict<string, any> out = {
+            "client_id": "app",
+            "redirect_uri": CALLBACK,
+            "response_type": "code",
+            "scope": "openid",
+            "state": "s1",
+            "code_challenge": oauth2.codeChallenge(VERIFIER),
+            "code_challenge_method": "S256",
+        };
+        for (name, value in extra) {
+            out[name] = value;
+        }
+        return out;
+    }
+
+    func ada(int ago = 0): requests.SignIn {
+        return requests.SignIn("ada", this.now - ago, ["pwd"]);
+    }
+
+    func query(string address): dict<string, any> {
+        return provider.parseForm(address.split("?")[1] as string);
+    }
+
+    func code(dict<string, any> extra = {}): string {
+        return this.query(this.site.approve(this.site.authorize(this.params(extra)), this.ada()))["code"] as string;
+    }
+
+    func basic(string id = "app", string secret = SECRET): string {
+        return "Basic " + bytes.toBase64(bytes.fromString(id + ":" + secret));
+    }
+
+    func exchange(string code, dict<string, any> extra = {}, ?string authorization = null): provider.Reply {
+        dict<string, any> form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": CALLBACK,
+            "code_verifier": VERIFIER,
+        };
+        for (name, value in extra) {
+            form[name] = value;
+        }
+        return this.site.token(authorization ?? this.basic(), form);
+    }
+
+    func outcome(provider.Reply reply): string {
+        return "${reply.status} ${reply.body["error"] ?? "ok"}";
+    }
+
+    /* The error an authorization request gets, and whether the browser is sent back with it. */
+    func refusal(dict<string, any> extra): string {
+        try {
+            this.site.authorize(this.params(extra));
+        } catch (errors.OAuthError e) {
+            if (e.redirect.isEmpty()) {
+                return "page ${e.code}";
+            }
+            let sent = this.query(e.redirect);
+            this.assertEquals(ISSUER, sent["iss"]);
+            this.assertEquals(e.code, sent["error"]);
+            return "sent ${e.code}";
+        }
+        return "accepted";
+    }
+
+    func client(dict<string, any> extra = {}): oidc.Client {
+        dict<string, any> opts = {
+            "clientId": "app",
+            "clientSecret": SECRET,
+            "redirectUri": CALLBACK,
+            "scopes": ["openid", "email"],
+            "transport": this.wire,
+            "clock": func(): int { return this.now; },
+        };
+        for (name, value in extra) {
+            opts[name] = value;
+        }
+        return oidc.discover(
+            ISSUER,
+            present(opts)
+        );
+    }
+
+    func signIn(oidc.Client client, dict<string, any> opts = {}): oidc.Login {
+        let start = client.begin(opts);
+        let step = this.site.next(this.site.authorize(this.query(start.url)), this.ada(), true);
+        this.assertEquals("redirect", step.kind);
+        return client.finish(start.flow, this.query(step.address));
+    }
+
+    /* ----- geblang-auth as the client ----- */
+
+    @test
+    func aClientSignsAUserIn(): void {
+        for (alg in ["", "ES384", "EdDSA"]) {
+            this.build({"idTokenAlg": alg});
+            let login = this.signIn(this.client());
+            this.assertEquals("ada", login.subject);
+            this.assertEquals("ada@example.test", login.verifiedEmail());
+            this.assertEquals(["pwd"], login.claims["amr"]);
+            this.assertEquals(START, login.claims["auth_time"]);
+            this.assertTrue(login.claims.contains("at_hash"));
+            this.assertEquals(["openid", "email"], login.tokens.scopes);
+        }
+    }
+
+    @test
+    func accessTokensWorkAtTheApiTheyAreFor(): void {
+        let login = this.signIn(this.client(), {"resource": API, "maxAge": 60});
+        let verify = func(string audience): any {
+            return bearer.JwtVerifier({
+                "issuer": ISSUER,
+                "audience": audience,
+                "jwksUri": this.site.address("jwks"),
+                "transport": this.wire,
+                "clock": this.site.clock,
+            }).verify(login.tokens.accessToken);
+        };
+        let access = verify(API) as bearer.Access;
+        this.assertEquals(
+            "ada app openid,email",
+            "${access.subject} ${access.clientId} ${access.scopes.join(",")}"
+        );
+        this.assertThrowsOf(func(): void {
+            verify(ISSUER);
+        }, "AuthError", "invalid_audience");
+        this.assertThrowsOf(func(): void {
+            this.client().verifyIdToken(login.tokens.accessToken);
+        }, "AuthError", "not an ID token");
+        this.now += 600 + 31;
+        this.assertThrowsOf(func(): void {
+            verify(API);
+        }, "AuthError", "expired");
+    }
+
+    @test
+    func everyWayToAuthenticateWorks(): void {
+        this.build({"authMethod": "client_secret_post"});
+        this.assertEquals("ada", this.signIn(this.client({"authMethod": "post"})).subject);
+        this.build({"authMethod": "none", "secret": null});
+        this.assertEquals("ada", this.signIn(this.client({"clientSecret": null})).subject);
+        string key = crypt.generateEcKey();
+        string set = json.stringify(crypt.jwks([{"pem": crypt.publicKey(key), "kid": "k"}]));
+        let signing = {"clientSecret": null, "privateKey": key, "keyId": "k", "signingAlg": "ES256"};
+        this.build({"authMethod": "private_key_jwt", "secret": null, "jwks": json.parse(set)});
+        this.assertEquals("ada", this.signIn(this.client(signing)).subject);
+        this.wire.pages["https://app.example/keys"] = set;
+        this.build({
+            "authMethod": "private_key_jwt",
+            "secret": null,
+            "jwksUri": "https://app.example/keys",
+        });
+        this.assertEquals("ada", this.signIn(this.client(signing)).subject);
+        this.assertEquals("ada", this.signIn(this.client(signing)).subject);
+        this.assertEquals(1, this.wire.fetched.get("https://app.example/keys"));
+    }
+
+    @test
+    func opaqueTokensAreNotReadable(): void {
+        this.build({"accessTokens": "opaque"});
+        string token = this.signIn(this.client()).tokens.accessToken;
+        this.assertFalse(token.contains("."));
+        this.assertNotEquals(null, this.grants.find("access", errors.hashOf("access", token)));
+    }
+
+    /* ----- the authorize endpoint ----- */
+
+    @test
+    func untrustedRequestsGetAPage(): void {
+        this.assertEquals("page invalid_client", this.refusal({"client_id": "nobody"}));
+        this.assertEquals("page invalid_request", this.refusal({"client_id": null}));
+        this.assertEquals("page invalid_request", this.refusal({"client_id": ["app", "app"]}));
+        this.assertEquals("page invalid_request", this.refusal({"redirect_uri": null}));
+        this.assertEquals(
+            "page invalid_request",
+            this.refusal({"redirect_uri": [CALLBACK, CALLBACK]})
+        );
+        this.assertEquals(
+            "page invalid_request",
+            this.refusal({"redirect_uri": CALLBACK + "/x", "response_type": "token"})
+        );
+    }
+
+    @test
+    func otherMistakesGoBackToTheClient(): void {
+        for (want, extra in {
+            "sent unsupported_response_type": {"response_type": "token"},
+            "sent request_not_supported": {"request": "x"},
+            "sent request_uri_not_supported": {"request_uri": "https://app.example/r"},
+            "sent registration_not_supported": {"registration": "{}"},
+            "sent invalid_scope": {"scope": "admin unknown"},
+            "sent invalid_target": {"resource": "https://other.example"},
+        }) {
+            this.assertEquals(want, this.refusal(extra));
+        }
+        for (extra in [
+            {"response_type": null},
+            {"response_mode": "fragment"},
+            {"code_challenge": null},
+            {"code_challenge": "short"},
+            {"code_challenge_method": null},
+            {"code_challenge_method": "plain"},
+            {"prompt": "none login"},
+            {"prompt": "create"},
+            {"max_age": "-1"},
+            {"scope": ["openid", "email"]},
+            {"state": ["a", "b"]},
+            {"nonce": "n".repeat(8193)},
+        ]) {
+            this.assertEquals("sent invalid_request", this.refusal(extra));
+        }
+        this.assertEquals("sent invalid_target", this.refusal({"resource": [API, API]}));
+        this.build({"grants": ["client_credentials"]});
+        this.assertEquals("sent unauthorized_client", this.refusal({}));
+    }
+
+    @test
+    func theClientsOwnQueryIsKept(): void {
+        string target = "http://localhost:4000/cb?x=1";
+        let sent = this.query(
+            this.site.deny(this.site.authorize(this.params({"redirect_uri": target})))
+        );
+        this.assertEquals(
+            {
+                "x": "1",
+                "error": "access_denied",
+                "error_description": "the request was not approved",
+                "state": "s1",
+                "iss": ISSUER,
+            },
+            sent
+        );
+    }
+
+    @test
+    func scopesTheClientMayNotHaveAreLeftOut(): void {
+        this.assertEquals(
+            ["openid"],
+            this.site.authorize(this.params({"scope": "openid admin phone openid"})).scopes
+        );
+    }
+
+    func step(dict<string, any> extra, ?requests.SignIn user, bool consented = true): string {
+        let step = this.site.next(this.site.authorize(this.params(extra)), user, consented);
+        return step.kind == "redirect" ? "${this.query(step.address)["error"] ?? "code"}" : step.kind;
+    }
+
+    @test
+    func usersSignInAndAgreeWhenTheyMust(): void {
+        this.assertEquals("login", this.step({}, null));
+        this.assertEquals("code", this.step({}, this.ada(5000)));
+        this.assertEquals("consent", this.step({}, this.ada(), false));
+        this.assertEquals("consent", this.step({"prompt": "consent"}, this.ada()));
+        this.assertEquals("login", this.step({"prompt": "login"}, this.ada(1)));
+        this.assertEquals("login", this.step({"prompt": "select_account consent"}, this.ada(1)));
+        this.assertEquals("login", this.step({"max_age": "60"}, this.ada(61)));
+        this.assertEquals("code", this.step({"max_age": "60"}, this.ada(60)));
+        this.assertEquals("login_required", this.step({"prompt": "none"}, null));
+        this.assertEquals(
+            "login_required",
+            this.step({"prompt": "none", "max_age": "0"}, this.ada(1))
+        );
+        this.assertEquals("consent_required", this.step({"prompt": "none"}, this.ada(), false));
+        this.assertEquals("code", this.step({"prompt": "none"}, this.ada()));
+        this.build({"skipConsent": true});
+        this.assertEquals("code", this.step({}, this.ada(), false));
+        this.build({"registered": false, "authMethod": "none", "secret": null});
+        this.assertEquals("consent", this.step({}, this.ada(), true));
+    }
+
+    @test
+    func aRequestSurvivesSigningIn(): void {
+        let saved = json.parse(json.stringify(this.site.authorize(this.params({"prompt": "login"})).toDict())) as dict<string, any>;
+        let before = this.ada();
+        this.now += 100;
+        let again = this.site.restore(saved);
+        this.assertEquals("redirect", this.site.next(again, this.ada(), true).kind);
+        this.assertEquals("redirect", this.site.next(again, before, true).kind);
+        this.assertEquals(
+            "login",
+            this.site.next(again, requests.SignIn("ada", START - 1), true).kind
+        );
+        this.assertThrowsOf(func(): void {
+            this.site.approve(again, requests.SignIn("ada", START - 1));
+        }, "ValueError", "sign in again");
+        this.build({"redirectUris": ["https://app.example/moved"]});
+        this.assertThrowsOf(func(): void {
+            this.site.restore(saved);
+        }, "OAuthError", "not registered");
+        this.assertThrowsOf(func(): void {
+            requests.SignIn("ada lovelace", 1);
+        }, "ValueError", "subject");
+    }
+
+    /* ----- the token endpoint ----- */
+
+    @test
+    func codesAreBoundToTheirRequest(): void {
+        string code = this.code();
+        for (extra in [
+            {"code_verifier": VERIFIER + "x"},
+            {"redirect_uri": "http://localhost/cb?x=1"},
+            {"code": code + "x"},
+        ]) {
+            this.assertEquals("400 invalid_grant", this.outcome(this.exchange(code, extra)));
+        }
+        this.assertEquals(
+            "400 invalid_grant",
+            this.outcome(this.exchange(code, {"client_id": "other"}, ""))
+        );
+        for (missing in ["code", "code_verifier", "redirect_uri", "grant_type"]) {
+            this.assertEquals(
+                "400 invalid_request",
+                this.outcome(this.exchange(code, {missing: null}))
+            );
+        }
+        this.assertEquals(
+            "400 unsupported_grant_type",
+            this.outcome(this.exchange(code, {"grant_type": "password"}))
+        );
+        let good = this.exchange(code);
+        this.assertEquals("200 ok", this.outcome(good));
+        this.assertEquals("no-store", good.headers["Cache-Control"]);
+    }
+
+    @test
+    func codesExpireAfterAMinute(): void {
+        string first = this.code();
+        string second = this.code();
+        this.now += 59;
+        this.assertEquals("200 ok", this.outcome(this.exchange(first)));
+        this.now += 1;
+        this.assertEquals("400 invalid_grant", this.outcome(this.exchange(second)));
+    }
+
+    @test
+    func aCodeUsedTwiceEndsItsGrant(): void {
+        string code = this.code();
+        string grant = this.grants.find("code", errors.hashOf("code", code))["grantId"] as string;
+        this.assertEquals("200 ok", this.outcome(this.exchange(code)));
+        this.assertTrue(this.grants.isLive(grant));
+        this.now += 1000;
+        this.assertEquals("400 invalid_grant", this.outcome(this.exchange(code)));
+        this.assertFalse(this.grants.isLive(grant));
+    }
+
+    @test
+    func onlyOneOfManyExchangesWins(): void {
+        string code = this.code();
+        list<any> waiting = [];
+        for (i in 1..8) {
+            waiting.push(async.run(func(): any { return this.exchange(code).status; }));
+        }
+        int won = 0;
+        for (task in waiting) {
+            won += async.await(task) == 200 ? 1 : 0;
+        }
+        this.assertTrue(won <= 1);
+        this.assertEquals("400 invalid_grant", this.outcome(this.exchange(code)));
+    }
+
+    @test
+    func clientsMustProveWhoTheyAre(): void {
+        string code = this.code();
+        for (authorization in [
+            this.basic("app", SECRET + "x"),
+            this.basic("nobody"),
+            this.basic("other", ""),
+            "Basic !!",
+            "Basic " + bytes.toBase64(bytes.fromString("app")),
+            "Basic " + bytes.toBase64(bytes.fromString("app:%zz")),
+            "Bearer x",
+        ]) {
+            let reply = this.exchange(code, {}, authorization);
+            this.assertEquals("401 invalid_client", this.outcome(reply));
+            this.assertTrue(reply.headers.contains("WWW-Authenticate"));
+        }
+        this.assertEquals("401 invalid_client", this.outcome(this.exchange(code, {}, "")));
+        this.assertEquals(
+            "401 invalid_client",
+            this.outcome(this.exchange(code, {"client_id": "app"}, ""))
+        );
+        this.assertEquals(
+            "401 invalid_client",
+            this.outcome(this.exchange(code, {"client_id": "app", "client_secret": SECRET}, ""))
+        );
+        this.assertEquals(
+            "401 invalid_client",
+            this.outcome(this.exchange(code, {"client_id": "other"}))
+        );
+        this.assertEquals(
+            "400 invalid_request",
+            this.outcome(this.exchange(code, {"client_secret": SECRET}))
+        );
+        this.assertEquals("200 ok", this.outcome(this.exchange(code, {"client_id": "app"})));
+    }
+
+    @test
+    func assertionsMustBeMeantForUsAndNew(): void {
+        string key = crypt.generateEcKey();
+        this.build({
+            "authMethod": "private_key_jwt",
+            "secret": null,
+            "jwks": crypt.jwks([crypt.publicKey(key)]),
+        });
+        let send = func(dict<string, any> changes, string signer): string {
+            dict<string, any> claims = {
+                "iss": "app",
+                "sub": "app",
+                "aud": ISSUER,
+                "jti": "1",
+                "exp": this.now + 60,
+            };
+            for (name, value in changes) {
+                claims[name] = value;
+            }
+            return this.outcome(
+                this.exchange(
+                    this.code(),
+                    {
+                        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                        "client_assertion": crypt.jwtSign(claims, signer, {"alg": "ES256"}),
+                    },
+                    ""
+                )
+            );
+        };
+        this.assertEquals("200 ok", send({}, key));
+        this.assertEquals("401 invalid_client", send({}, key));
+        this.assertEquals("200 ok", send({"jti": "2", "aud": [ISSUER + "/oauth2/token"]}, key));
+        for (changes in [
+            {"aud": "https://other.example"},
+            {"aud": [ISSUER, "https://other.example"]},
+            {"iss": "other"},
+            {"sub": "other"},
+            {"exp": this.now - 61},
+            {"exp": this.now + 3601},
+            {"exp": null},
+            {"jti": null},
+        ]) {
+            let unique = changes.copy();
+            if (!unique.contains("jti")) {
+                unique["jti"] = json.stringify(changes);
+            }
+            this.assertEquals("401 invalid_client", send(unique, key));
+        }
+        this.assertEquals("401 invalid_client", send({"jti": "3"}, crypt.generateEcKey()));
+    }
+
+    @test
+    func tokensStayWithinTheApproval(): void {
+        this.assertEquals(
+            "400 invalid_target",
+            this.outcome(this.exchange(this.code(), {"resource": API}))
+        );
+        this.assertEquals(
+            "200 ok",
+            this.outcome(this.exchange(this.code({"resource": API}), {"resource": API}))
+        );
+        let plain = this.exchange(this.code({"scope": "email"}));
+        this.assertEquals("email", plain.body["scope"]);
+        this.assertFalse(plain.body.contains("id_token"));
+        string code = this.code();
+        this.users = {};
+        this.assertEquals("400 invalid_grant", this.outcome(this.exchange(code)));
+    }
+
+    @test
+    func claimsCannotReplaceTheProvidersOwn(): void {
+        this.users = {
+            "ada": {"sub": "eve", "aud": "other", "nonce": "x", "events": {}, "name": "Ada"},
+        };
+        let body = this.exchange(this.code({"scope": "openid email"})).body;
+        let claims = crypt.jwtDecode(body["id_token"] as string)["payload"];
+        this.assertEquals("ada", claims["sub"]);
+        this.assertEquals("app", claims["aud"]);
+        this.assertEquals("Ada", claims["name"]);
+        this.assertFalse((claims as dict<string, any>).contains("nonce"));
+        this.assertFalse((claims as dict<string, any>).contains("events"));
+    }
+
+    @test
+    func oldRecordsAreRemoved(): void {
+        string code = this.code();
+        string key = errors.hashOf("code", code);
+        string grant = this.grants.find("code", key)["grantId"] as string;
+        this.now += 3700;
+        this.code();
+        this.assertTrue(this.grants.find("code", key) == null);
+        this.assertFalse(this.grants.isLive(grant));
+    }
+
+    @test
+    func storedRecordsHoldNoSecrets(): void {
+        string code = this.code();
+        let body = this.exchange(code).body;
+        string kept = "${this.grants._tokens.values()}";
+        this.assertFalse(kept.contains(code));
+        this.assertFalse(kept.contains(body["access_token"] as string));
+    }
+
+    @test
+    func formsAreReadStrictly(): void {
+        this.assertEquals(
+            {"a": "1 2", "b": ["x", "", "z&"], "c": ""},
+            provider.parseForm("a=1+2&b=x&b=&&b=z%26&c")
+        );
+        this.assertThrowsOf(func(): void {
+            provider.parseForm("a=%zz");
+        }, "OAuthError", "form-encoded");
+    }
+
+    /* A server that gives each request its own copy of everything must still use codes once and fetch keys once. */
+    @test
+    func isolatedRequestsShareWhatTheyMust(): void {
+        string key = crypt.generateEcKey();
+        string set = json.stringify(crypt.jwks([crypt.publicKey(key)]));
+        let fetches = store.Store();
+        let app = http.listen("127.0.0.1:0", func(dict<string, any> request): any {
+            fetches.incr("n");
+            return {"status": 200, "body": set};
+        });
+        defer http.close(app);
+        let site = provider.Provider({
+            "issuer": ISSUER,
+            "clients": clients.ClientList([
+                clients.Client({
+                    "id": "app",
+                    "authMethod": "private_key_jwt",
+                    "jwksUri": "http://" + http.serverAddr(app) + "/",
+                    "redirectUris": [CALLBACK],
+                }),
+            ]),
+            "keys": keys.KeyRing({
+                "store": keys.MemoryKeyStore(),
+                "encryptionSecrets": [SECRET],
+                "algorithms": ["ES256"],
+            }),
+            "grants": grants.MemoryGrantStore(),
+            "claims": func(string subject, list<string> scopes): any { return {}; },
+        });
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> request): any {
+            let reply = site.token("", provider.parseForm(request["body"] as string));
+            return http.jsonResponse(reply.body, reply.status);
+        });
+        defer http.close(server);
+        let approve = func(): string {
+            return this.query(site.approve(site.authorize(this.params()), requests.SignIn("ada", site.now())))["code"] as string;
+        };
+        let send = func(string code, string id): int {
+            string assertion = crypt.jwtSign(
+                {"iss": "app", "sub": "app", "aud": ISSUER, "jti": id, "exp": site.now() + 60},
+                key,
+                {"alg": "ES256"}
+            );
+            return http.post("http://" + http.serverAddr(server), "grant_type=authorization_code&code=${code}&redirect_uri=${CALLBACK}&code_verifier=${VERIFIER}&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion=${assertion}").status();
+        };
+        string code = approve();
+        this.assertEquals(200, send(code, "1"));
+        this.assertEquals(400, send(code, "2"));
+        this.assertEquals(401, send(approve(), "1"));
+        this.assertEquals(200, send(approve(), "3"));
+        this.assertEquals(1, fetches.get("n"));
+    }
+}

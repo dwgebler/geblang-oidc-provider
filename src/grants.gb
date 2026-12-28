@@ -1,0 +1,99 @@
+module geboidc.grants;
+import freeze;
+import store;
+
+/**
+ * Where codes and tokens are kept, as hashes. A grant is one approval by a
+ * user, and every code and token that comes from it carries its id, so that
+ * ending the grant ends them all.
+ *
+ * A token record is a flat dict: `key` (a hash), `kind`, `grantId` (may be
+ * empty), `data` (JSON text) and `expiresAt` (Unix seconds).
+ */
+export interface GrantStore {
+    /** Records a grant: `id`, `clientId`, `subject` and `createdAt`. */
+    func start(dict<string, any> grant): void;
+
+    /** Saves a token record. False when its `key` exists. */
+    func save(dict<string, any> token): bool;
+
+    /** The record, expired or not, with a bool `used` added; or null. */
+    func find(string kind, string key): ?dict<string, any>;
+
+    /**
+     * Marks a record as used. True for exactly one caller, however many ask
+     * at once and on however many servers: use one conditional update. It
+     * must not be undone if the request fails later.
+     */
+    func use(string key): bool;
+
+    /** Ends a grant for good. Must also stop tokens saved for it afterwards. */
+    func end(string grantId): void;
+
+    /** Whether a grant exists and has not ended. */
+    func isLive(string grantId): bool;
+
+    /** Deletes records that expired before `time`, and grants with no records left. */
+    func purge(int time): void;
+}
+
+/** Keeps everything until the program ends, for development and tests. */
+export class MemoryGrantStore implements GrantStore {
+    store.Store _grants;
+    store.Store _tokens;
+    store.Store _used;
+
+    func MemoryGrantStore() {
+        this._grants = store.Store();
+        this._tokens = store.Store();
+        this._used = store.Store();
+    }
+
+    func start(dict<string, any> grant): void {
+        this._grants.set(grant["id"] as string, freeze.deep(grant.copy()));
+    }
+
+    func save(dict<string, any> token): bool {
+        return this._tokens.compareAndSet(token["key"] as string, null, freeze.deep(token.copy()));
+    }
+
+    func find(string kind, string key): ?dict<string, any> {
+        let found = this._tokens.get(key);
+        if (found == null || found["kind"] != kind) {
+            return null;
+        }
+        dict<string, any> out = (found as dict<string, any>).copy();
+        out["used"] = this._used.has(key);
+        return out;
+    }
+
+    func use(string key): bool {
+        return this._tokens.has(key) && this._used.compareAndSet(key, null, true);
+    }
+
+    func end(string grantId): void {
+        this._grants.delete(grantId);
+    }
+
+    func isLive(string grantId): bool {
+        return this._grants.has(grantId);
+    }
+
+    func purge(int time): void {
+        dict<string, bool> needed = {};
+        for (token in this._tokens.values()) {
+            if ((token["expiresAt"] as int) < time) {
+                this._tokens.delete(token["key"] as string);
+                this._used.delete(token["key"] as string);
+            } else {
+                needed[token["grantId"] as string] = true;
+            }
+        }
+        for (grant in this._grants.values()) {
+            /* A grant is recorded just before its first token. */
+            if (!needed.contains(grant["id"] as string) && (grant["createdAt"] as int) < time) {
+                this._grants.delete(grant["id"] as string);
+            }
+        }
+    }
+}

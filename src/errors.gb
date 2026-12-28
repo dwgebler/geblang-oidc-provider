@@ -1,0 +1,52 @@
+module geboidc.errors;
+import gebauth.support as support;
+
+/**
+ * A request this provider refuses. `code` is an OAuth2 error code and
+ * `message` a short explanation for the client's developer.
+ *
+ * From `Provider.authorize`: when `redirect` is set, send the browser there.
+ * When it is empty, the client or its address could not be trusted, so show
+ * an error page and do not redirect.
+ */
+export class OAuthError extends RuntimeError {
+    string code;
+    int status;
+    string redirect;
+
+    func OAuthError(string code, string message, int status = 400, string redirect = "") {
+        parent(message);
+        this.code = code;
+        this.status = status;
+        this.redirect = redirect;
+    }
+}
+
+/** A parameter that may appear once, or null when it is missing or empty, which OAuth2 treats alike. */
+export func single(dict<string, any> params, string name): ?string {
+    let value = params[name] ?? null;
+    if (value == null || value == "") {
+        return null;
+    }
+    if (!(value instanceof string)) {
+        throw OAuthError("invalid_request", "${name} must appear once");
+    }
+    if ((value as string).length() > 8192) {
+        throw OAuthError("invalid_request", "${name} is too long");
+    }
+    return value as string;
+}
+
+/** A single parameter that the request cannot do without. */
+export func required(dict<string, any> params, string name): string {
+    ?string value = single(params, name);
+    if (value == null) {
+        throw OAuthError("invalid_request", "${name} is required");
+    }
+    return value;
+}
+
+/** The key a secret value such as a code is stored under, so that the database holds nothing usable. */
+export func hashOf(string kind, string value): string {
+    return support.sha256(kind + "\n" + value).toHex();
+}

@@ -1,6 +1,7 @@
 import gebauth.jwks as jwks;
 import gebauth.oidc as oidc;
 import geboidc.clients as clients;
+import geboidc.grants as grants;
 import geboidc.keys as keys;
 import geboidc.provider as provider;
 import http;
@@ -38,6 +39,8 @@ func build(dict<string, any> extra = {}): provider.Provider {
         "issuer": "https://id.example",
         "clients": clients.ClientList([app({})]),
         "keys": ring(keys.MemoryKeyStore()),
+        "grants": grants.MemoryGrantStore(),
+        "claims": func(string subject, list<string> scopes): any { return {}; },
     };
     for (name, value in extra) {
         opts[name] = value;
@@ -101,6 +104,9 @@ class ProviderTest extends test.Test {
         for (message, extra in {
             "clients must be": {"clients": null},
             "keys must be": {"keys": null},
+            "grants must be": {"grants": null},
+            "claims must be": {"claims": null},
+            "less than the KeyRing": {"accessTokenSeconds": 86400},
             "not a valid scope": {"scopes": ["a b"]},
             "must be a path": {"paths": {"token": "https://evil.example"}},
             "unknown option": {"paths": {"tokens": "/token"}},

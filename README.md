@@ -8,9 +8,12 @@ no framework dependency. To sign in *with* a provider, use
 |---|---|
 | `geboidc.clients` | The apps that may ask for tokens |
 | `geboidc.keys` | Signing keys: created, rotated and stored encrypted |
-| `geboidc.provider` | The provider and its discovery document |
+| `geboidc.provider` | The provider: discovery, sign-in requests and tokens |
+| `geboidc.requests` | A checked sign-in request, and who is signed in |
+| `geboidc.grants` | Storage for codes and tokens |
+| `geboidc.errors` | Refused requests |
 
-**Status:** in development, not yet released, and not yet usable: there is no authorize or token endpoint so far.
+**Status:** in development, not yet released. Sign-in works, but there is no refresh, userinfo or logout so far.
 Needs Geblang 1.55.2 or later.
 
 ## Install
@@ -21,6 +24,7 @@ The package needs `geblang-auth` (namespace `gebauth`), which your app installs 
 
 ```gb
 import geboidc.clients as clients;
+import geboidc.grants as grants;
 import geboidc.keys as keys;
 import geboidc.provider as provider;
 import secrets;
@@ -42,6 +46,11 @@ let site = provider.Provider({
         "store": keyStore,
         "encryptionSecrets": [secrets.requireEnv("KEY_ENCRYPTION_SECRET")],
     }),
+    "grants": grants.MemoryGrantStore(),
+    "claims": func(string subject, list<string> scopes): any {
+        let user = findUser(subject);
+        return user == null ? null : (scopes.contains("email") ? {"email": user.email, "email_verified": true} : {});
+    },
 });
 ```
 
@@ -53,6 +62,50 @@ Create the provider once, at startup, and share it. Then serve:
   `site.keys.cacheSeconds()`, and no longer.
 
 The issuer cannot change later, because every client and token names it.
+
+`claims` says what clients learn about a user, for the scopes they were granted. Return null for a user who may no longer sign in.
+
+## The authorize endpoint
+
+Serve it for `GET` and `POST` at `/oauth2/authorize`.
+
+```gb
+import geboidc.errors as errors;
+import geboidc.requests as requests;
+
+try {
+    let request = site.authorize(provider.parseForm(query));
+    let step = site.next(request, user, consented);
+    # "redirect": send the browser to step.address.
+    # "login": keep request.toDict() on the server, sign the user in, then
+    #          call site.next again with site.restore(saved).
+    # "consent": ask the user, then redirect to site.approve(request, user)
+    #            or site.deny(request).
+} catch (errors.OAuthError e) {
+    # Redirect to e.redirect. If it is empty, show an error page instead.
+}
+```
+
+- `user` is `requests.SignIn(id, signedInAt, ["pwd"])`, or null when nobody is signed in. The ID must be permanent, and must not be
+  an email address.
+- For "login", have the user sign in even if they already are: the client asked for that. Then use the new sign-in time.
+- `consented` is whether this user agreed before to give this client `request.scopes` and `request.resource`. You store that.
+- Protect the consent form against CSRF, and forbid showing it in a frame.
+
+## The token endpoint
+
+Serve it for `POST` at `/oauth2/token`:
+
+```gb
+let reply = site.token(authorizationHeader, provider.parseForm(body));
+# Send reply.body as JSON, with reply.status and reply.headers.
+```
+
+Codes work once, for a minute. Using one twice ends the approval it came from. PKCE is required for every client. Access tokens and
+ID tokens last 10 minutes; `accessTokenSeconds` and `idTokenSeconds` change that.
+
+`MemoryGrantStore` is for development. To use a database, implement `GrantStore`; `use` must be a single conditional update, so that
+only one of several simultaneous requests can succeed.
 
 ## Clients
 

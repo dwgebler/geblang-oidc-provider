@@ -20,6 +20,7 @@ const list<string> OPTIONS = [
     "grants",
     "scopes",
     "resources",
+    "introspects",
     "accessTokens",
     "idTokenAlg",
     "skipConsent",
@@ -62,6 +63,8 @@ export func hashSecret(string secret): string {
  * - `grants`: default "authorization_code".
  * - `scopes`: what it may ask for. Default "openid".
  * - `resources`: the APIs it may ask for tokens for.
+ * - `introspects`: for an API that asks the provider about the tokens it
+ *   receives: its own addresses, as other clients list them in `resources`.
  * - `accessTokens`: "jwt" (default) or "opaque".
  * - `idTokenAlg`: when it needs another algorithm than the provider's first.
  * - `skipConsent`: for your own apps.
@@ -80,6 +83,7 @@ export class Client {
     list<string> grants;
     list<string> scopes;
     list<string> resources;
+    list<string> introspects;
     string accessTokens;
     string idTokenAlg;
     bool skipConsent;
@@ -125,7 +129,11 @@ export class Client {
             requireScope("Client", scope);
         }
         this.resources = support.stringsOption("Client", opts, "resources", []);
-        for (resource in this.resources) {
+        this.introspects = support.stringsOption("Client", opts, "introspects", []);
+        if (!this.introspects.isEmpty() && this.isPublic()) {
+            throw ValueError("Client: introspects needs a client that can prove who it is");
+        }
+        for (resource in [...this.resources, ...this.introspects]) {
             support.resourceOption("Client", {"resource": resource});
         }
         this.accessTokens = support.stringOption("Client", opts, "accessTokens", "jwt");
@@ -224,6 +232,7 @@ export class Client {
             "grants": this.grants.copy(),
             "scopes": this.scopes.copy(),
             "resources": this.resources.copy(),
+            "introspects": this.introspects.copy(),
             "accessTokens": this.accessTokens,
             "idTokenAlg": this.idTokenAlg,
             "skipConsent": this.skipConsent,

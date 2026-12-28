@@ -13,7 +13,7 @@ no framework dependency. To sign in *with* a provider, use
 | `geboidc.grants` | Storage for codes and tokens |
 | `geboidc.errors` | Refused requests |
 
-**Status:** in development, not yet released. Sign-in works, but there is no refresh, userinfo or logout so far.
+**Status:** in development, not yet released. Sign-in, refresh, userinfo and revocation work, but there is no logout so far.
 Needs Geblang 1.55.2 or later.
 
 ## Install
@@ -63,7 +63,8 @@ Create the provider once, at startup, and share it. Then serve:
 
 The issuer cannot change later, because every client and token names it.
 
-`claims` says what clients learn about a user, for the scopes they were granted. Return null for a user who may no longer sign in.
+`claims` says what clients learn about a user, for the scopes they were granted. It is asked at sign-in, refresh, userinfo and
+introspection. Return null for a user who may no longer sign in, and all of those stop working for them.
 
 ## The authorize endpoint
 
@@ -104,8 +105,43 @@ let reply = site.token(authorizationHeader, provider.parseForm(body));
 Codes work once, for a minute. Using one twice ends the approval it came from. PKCE is required for every client. Access tokens and
 ID tokens last 10 minutes; `accessTokenSeconds` and `idTokenSeconds` change that.
 
+### Refresh tokens
+
+A client gets refresh tokens when its `grants` include both `"authorization_code"` and `"refresh_token"`. Each works once and comes back
+with a new one. It lasts 30 days if unused; `refreshTokenSeconds` changes that. Using one twice ends the approval and every token
+from it, because someone else may have a copy. The user then has to sign in again.
+
+### Storage
+
 `MemoryGrantStore` is for development. To use a database, implement `GrantStore`; `use` must be a single conditional update, so that
 only one of several simultaneous requests can succeed.
+
+## Userinfo, revocation and introspection
+
+| Serve | At | With |
+|---|---|---|
+| `GET` and `POST` | `/oauth2/userinfo` | `site.userinfo(authorizationHeader)` |
+| `POST` | `/oauth2/revoke` | `site.revoke(authorizationHeader, provider.parseForm(body))` |
+| `POST` | `/oauth2/introspect` | `site.introspect(authorizationHeader, provider.parseForm(body))` |
+
+Each returns the same kind of reply as `site.token`.
+
+- **Userinfo** accepts only tokens issued without a `resource`. Otherwise any API that receives a token could use it to read the user's
+  profile.
+- **Revoking** a refresh token ends the whole approval. A revoked access token stops working here and at introspection, but an API that
+  checks JWTs by itself accepts it until it expires, at most 10 minutes later. Give the client `"accessTokens": "opaque"` if that is
+  too long.
+- **Introspection** is how an API checks opaque tokens. Register the API as a client of its own, which can see only tokens meant for it:
+
+```gb
+clients.Client({
+    "id": "orders-api",
+    "authMethod": "client_secret_basic",
+    "secret": secrets.requireEnv("ORDERS_API_SECRET"),
+    "grants": [],
+    "introspects": ["https://orders.example.com"],
+});
+```
 
 ## Clients
 

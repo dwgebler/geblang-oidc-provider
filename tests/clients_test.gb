@@ -199,6 +199,18 @@ class ClientsTest extends test.Test {
     }
 
     @test
+    func onlyProvenApisMayAskAboutTokens(): void {
+        this.refuses("introspects needs a client that can prove", {
+            "introspects": ["https://api.example"],
+        });
+        this.refuses("", {
+            "introspects": ["not an address"],
+            "authMethod": "client_secret_basic",
+            "secret": SECRET,
+        });
+    }
+
+    @test
     func clientsSurviveStorage(): void {
         let c = this.client({
             "name": "App",
@@ -207,13 +219,14 @@ class ClientsTest extends test.Test {
             "grants": ["authorization_code", "refresh_token"],
             "scopes": ["openid", "email"],
             "resources": ["https://api.example"],
+            "introspects": ["https://app.example/api"],
             "accessTokens": "opaque",
             "idTokenAlg": "ES256",
             "skipConsent": true,
         });
         let stored = json.parse(json.stringify(c.toDict())) as dict<string, any>;
         this.assertEquals(c.toDict(), clients.Client(stored).toDict());
-        this.assertEquals(17 - 1, stored.length());
+        this.assertEquals(17, stored.length());
     }
 
     @test

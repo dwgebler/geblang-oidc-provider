@@ -21,7 +21,7 @@ export interface GrantStore {
     func find(string kind, string key): ?dict<string, any>;
 
     /**
-     * Marks a record as used. True for exactly one caller, however many ask
+     * Marks a record as used, or an access token as revoked. True for exactly one caller, however many ask
      * at once and on however many servers: use one conditional update. It
      * must not be undone if the request fails later.
      */

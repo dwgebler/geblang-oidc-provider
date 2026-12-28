@@ -2,6 +2,7 @@ module geboidc.provider;
 import async;
 import bytes;
 import crypt;
+import gebauth.errors as authErrors;
 import gebauth.jwt as jwt;
 import gebauth.support as support;
 import gebauth.transport as transport;
@@ -41,9 +42,12 @@ const dict<string, string> PATHS = {
     "authorize": "/oauth2/authorize",
     "token": "/oauth2/token",
     "jwks": "/oauth2/jwks",
+    "userinfo": "/oauth2/userinfo",
+    "revoke": "/oauth2/revoke",
+    "introspect": "/oauth2/introspect",
 };
 
-/** What to send back from the token endpoint: `body` as JSON, with these headers. */
+/** What to send back to a client: `body` as JSON, with these headers. */
 export class Reply {
     int status;
     dict<string, string> headers;
@@ -92,12 +96,14 @@ export func parseForm(string text): dict<string, any> {
  * - `issuer`: its address, such as "https://id.example.com". Every token and
  *   client names it, so it cannot change later.
  * - `clients`: a `ClientStore`. `keys`: a `KeyRing`. `grants`: a `GrantStore`.
- * - `claims`: `func(string subject, list<string> scopes): ?dict`, what an ID
- *   token says about a user, such as `email` when that scope was granted.
+ * - `claims`: `func(string subject, list<string> scopes): ?dict`, what
+ *   clients learn about a user, such as `email` when that scope was granted.
  *   Return null for a user who no longer exists or may not sign in.
  * - `scopes`: what clients may be allowed to ask for. "openid" is always included.
- * - `paths`: where you serve `authorize`, `token` and `jwks`, after the issuer.
+ * - `paths`: where you serve `authorize`, `token`, `jwks`, `userinfo`,
+ *   `revoke` and `introspect`, after the issuer.
  * - `accessTokenSeconds`, `idTokenSeconds`: how long they last. Default 600.
+ * - `refreshTokenSeconds`: how long a refresh token may lie unused. Default 30 days.
  * - `transport`, `clock`: as in geblang-auth, for reading clients' keys and for tests.
  */
 export class Provider {
@@ -110,6 +116,7 @@ export class Provider {
     callable claims;
     int accessTokenSeconds;
     int idTokenSeconds;
+    int refreshTokenSeconds;
     callable clock;
     clientauth.ClientAuthenticator _authenticator;
 
@@ -124,6 +131,7 @@ export class Provider {
             "paths",
             "accessTokenSeconds",
             "idTokenSeconds",
+            "refreshTokenSeconds",
             "transport",
             "clock",
         ]);
@@ -173,6 +181,13 @@ export class Provider {
         this.claims = describe as callable;
         this.accessTokenSeconds = this._lifetime(opts, "accessTokenSeconds");
         this.idTokenSeconds = this._lifetime(opts, "idTokenSeconds");
+        this.refreshTokenSeconds = support.intOption(
+            "Provider",
+            opts,
+            "refreshTokenSeconds",
+            30 * 86400,
+            1
+        );
         this.clock = opts.contains("clock") ? support.clockOption("Provider", opts) : this.keys.clock;
         let self = this;
         this._authenticator = clientauth.ClientAuthenticator(
@@ -232,18 +247,28 @@ export class Provider {
 
     /** What clients need to know, for OpenID Connect Discovery and RFC 8414 alike. */
     func metadata(): dict<string, any> {
+        let signing = jwt.PUBLIC_KEY_ALGS;
         return {
             "issuer": this.issuer,
             "authorization_endpoint": this.address("authorize"),
             "token_endpoint": this.address("token"),
             "jwks_uri": this.address("jwks"),
+            "userinfo_endpoint": this.address("userinfo"),
+            "revocation_endpoint": this.address("revoke"),
+            "introspection_endpoint": this.address("introspect"),
             "scopes_supported": this.scopes.copy(),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
-            "grant_types_supported": ["authorization_code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": clients.AUTH_METHODS.copy(),
-            "token_endpoint_auth_signing_alg_values_supported": jwt.PUBLIC_KEY_ALGS.copy(),
+            "token_endpoint_auth_signing_alg_values_supported": signing.copy(),
+            "revocation_endpoint_auth_methods_supported": clients.AUTH_METHODS.copy(),
+            "revocation_endpoint_auth_signing_alg_values_supported": signing.copy(),
+            "introspection_endpoint_auth_methods_supported": clients.AUTH_METHODS.filter(
+                func(string name): bool { return name != "none"; }
+            ),
+            "introspection_endpoint_auth_signing_alg_values_supported": signing.copy(),
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": this.keys.algorithms.copy(),
             "authorization_response_iss_parameter_supported": true,
@@ -383,16 +408,22 @@ export class Provider {
      * value or an empty string, and `form` the body, as from `parseForm`.
      */
     func token(string authorization, dict<string, any> form): Reply {
-        try {
-            let client = this._authenticator.identify(authorization, form);
+        return this._answer(authorization, form, func(clients.Client client): Reply {
             string grant = errors.required(form, "grant_type");
-            if (grant != "authorization_code") {
+            if (!["authorization_code", "refresh_token"].contains(grant)) {
                 throw errors.OAuthError("unsupported_grant_type", "that grant_type is not supported");
             }
             if (!client.grants.contains(grant)) {
                 throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
             }
-            return this._exchangeCode(client, form);
+            return grant == "refresh_token" ? this._refresh(client, form) : this._exchangeCode(client, form);
+        });
+    }
+
+    /* Runs `work` for the client that sent the request, and turns a refusal into a reply. */
+    func _answer(string authorization, dict<string, any> form, callable work): Reply {
+        try {
+            return work(this._authenticator.identify(authorization, form)) as Reply;
         } catch (errors.OAuthError e) {
             dict<string, string> headers = {};
             if (e.status == 401) {
@@ -426,17 +457,61 @@ export class Provider {
         if (this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(grantId)) {
             throw refused;
         }
-        ?string resource = requests.resourceOf(form, client);
-        if (resource != null && resource != data["resource"]) {
-            throw errors.OAuthError("invalid_target", "the user did not approve that resource");
-        }
-        return this._issue(client, grantId, data);
+        checkResource(client, form, data);
+        return this._issue(client, grantId, data, scopesIn(data));
     }
 
-    /* The answer with new tokens for an approval described by `data`. */
-    func _issue(clients.Client client, string grantId, dict<string, any> data): Reply {
+    func _refresh(clients.Client client, dict<string, any> form): Reply {
+        string token = errors.required(form, "refresh_token");
+        let found = this.grants.find("refresh", errors.hashOf("refresh", token));
+        let refused = errors.OAuthError("invalid_grant", "the refresh token is not valid");
+        if (found == null) {
+            throw refused;
+        }
+        let data = json.parse(found["data"] as string) as dict<string, any>;
+        if (data["clientId"] != client.id) {
+            throw refused;
+        }
+        string grantId = found["grantId"] as string;
+        if (found["used"] as bool) {
+            /* Two programs have it, and one may be a thief. Neither may go on. */
+            this.grants.end(grantId);
+            throw refused;
+        }
+        if (this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(grantId)) {
+            throw refused;
+        }
+        checkResource(client, form, data);
+        if (data["resource"] != null && !client.resources.contains(data["resource"] as string)) {
+            throw errors.OAuthError("invalid_target", "the client may no longer use that resource");
+        }
+        /* The client may have lost scopes since the user approved them. */
+        list<string> scopes = scopesIn(data).filter(func(string scope): bool {
+            return client.scopes.contains(scope) && this.scopes.contains(scope);
+        });
+        ?string wanted = errors.single(form, "scope");
+        if (wanted != null) {
+            list<string> named = wanted.split(" ");
+            if (named.any(func(string scope): bool { return !scopes.contains(scope); })) {
+                throw errors.OAuthError("invalid_scope", "the user did not approve those scopes");
+            }
+            scopes = scopes.filter(func(string scope): bool { return named.contains(scope); });
+        }
+        if (scopes.isEmpty()) {
+            throw errors.OAuthError("invalid_scope", "none of the approved scopes are left");
+        }
+        /* Spent last, so that a failure before this does not cost the client its token. */
+        let reply = this._issue(client, grantId, data, scopes);
+        if (!this.grants.use(found["key"] as string)) {
+            this.grants.end(grantId);
+            throw refused;
+        }
+        return reply;
+    }
+
+    /* New tokens for the approval described by `data`, limited to `scopes`. */
+    func _issue(clients.Client client, string grantId, dict<string, any> data, list<string> scopes): Reply {
         string subject = data["subject"] as string;
-        list<string> scopes = [scope as string for scope in data["scopes"] as list<any>];
         let about = async.call(this.claims, subject, scopes.copy());
         if (about == null) {
             throw errors.OAuthError("invalid_grant", "the user can no longer sign in");
@@ -457,6 +532,21 @@ export class Provider {
                 accessToken,
                 now
             );
+        }
+        if (client.grants.contains("refresh_token")) {
+            string refreshToken = support.randomToken();
+            this._save("refresh", refreshToken, grantId, now + this.refreshTokenSeconds, {
+                "clientId": client.id,
+                "subject": subject,
+                /* Everything approved, even when this request asked for less. */
+                "scopes": data["scopes"],
+                "resource": data["resource"],
+                "authTime": data["authTime"],
+                "methods": data["methods"],
+                /* A nonce belongs to the first ID token only. */
+                "nonce": null,
+            });
+            body["refresh_token"] = refreshToken;
         }
         return Reply(200, body);
     }
@@ -511,6 +601,151 @@ export class Provider {
             claims["amr"] = data["methods"];
         }
         return this.keys.sign(claims, "JWT", alg);
+    }
+
+    /* ----- tokens in use ----- */
+
+    /**
+     * Answers a POST to the revocation endpoint (RFC 7009). Revoking a refresh
+     * token ends the whole approval. An API that checks JWTs by itself accepts
+     * a revoked access token until it expires.
+     */
+    func revoke(string authorization, dict<string, any> form): Reply {
+        return this._answer(authorization, form, func(clients.Client client): Reply {
+            string token = errors.required(form, "token");
+            let refresh = this.grants.find("refresh", errors.hashOf("refresh", token));
+            let found = refresh ?? this._accessRecord(token);
+            /* A token that is already gone counts as success. */
+            if (found != null) {
+                if (json.parse(found["data"] as string)["clientId"] != client.id) {
+                    throw errors.OAuthError("invalid_grant", "the token belongs to another client");
+                }
+                if (refresh != null) {
+                    this.grants.end(found["grantId"] as string);
+                } else {
+                    this.grants.use(found["key"] as string);
+                }
+            }
+            return Reply(200, {});
+        });
+    }
+
+    /**
+     * Answers a POST to the introspection endpoint (RFC 7662), where an API asks
+     * about an access token. A client learns only about its own tokens and
+     * those for the APIs in its `introspects`. Refresh tokens are reported as
+     * inactive, so that no API mistakes one for an access token.
+     */
+    func introspect(string authorization, dict<string, any> form): Reply {
+        return this._answer(authorization, form, func(clients.Client client): Reply {
+            if (client.isPublic()) {
+                throw errors.OAuthError("invalid_client", "the client could not be authenticated", 401);
+            }
+            let data = this._active(errors.required(form, "token"));
+            if (data == null || (data["clientId"] != client.id && !client.introspects.contains(data["audience"] as string)) || this._about(data) == null) {
+                return Reply(200, {"active": false});
+            }
+            return Reply(200, {
+                "active": true,
+                "token_type": "Bearer",
+                "iss": this.issuer,
+                "sub": data["subject"],
+                "aud": data["audience"],
+                "client_id": data["clientId"],
+                "scope": scopesIn(data).join(" "),
+                "iat": data["issuedAt"],
+                "exp": data["expiresAt"],
+            });
+        });
+    }
+
+    /**
+     * Answers a GET or POST to the userinfo endpoint. `authorization` is that
+     * header's value. A token for an API is refused, because otherwise every
+     * API that receives one could read the user's profile.
+     */
+    func userinfo(string authorization): Reply {
+        if (!authorization.lower().startsWith("bearer ")) {
+            return Reply(
+                401,
+                {"error": "invalid_token", "error_description": "an access token is required"},
+                {"WWW-Authenticate": "Bearer"}
+            );
+        }
+        let data = this._active(authorization.substring(7).trim());
+        if (data == null || data["audience"] != this.issuer) {
+            return bearerRefusal(401, "invalid_token", "the access token is not valid here");
+        }
+        if (!scopesIn(data).contains("openid")) {
+            return bearerRefusal(403, "insufficient_scope", "the openid scope is required");
+        }
+        let about = this._about(data);
+        if (about == null) {
+            return bearerRefusal(401, "invalid_token", "the access token is not valid here");
+        }
+        dict<string, any> body = (about as dict<string, any>).omit(RESERVED_CLAIMS);
+        body["sub"] = data["subject"];
+        return Reply(200, body);
+    }
+
+    /* What the app says about the token's user now, or null when they may no longer sign in. */
+    func _about(dict<string, any> data): any {
+        return async.call(this.claims, data["subject"], scopesIn(data));
+    }
+
+    /* The saved record of an access token of either kind, whatever its state. */
+    func _accessRecord(string token): ?dict<string, any> {
+        if (!token.contains(".")) {
+            return this.grants.find("access", errors.hashOf("access", token));
+        }
+        try {
+            let head = jwt.header(token);
+            if (head["typ"] != "at+jwt") {
+                return null;
+            }
+            for (key in jwt.candidates(this.keys.jwks(), head)) {
+                let claims = jwt.verifyWith(token, key, head["alg"] as string, {
+                    "issuer": this.issuer,
+                    "now": this.now(),
+                });
+                return this.grants.find("access", jwt.stringClaim(claims, "jti"));
+            }
+        } catch (authErrors.AuthError e) {
+            /* Not one of ours, altered or expired. */
+        }
+        return null;
+    }
+
+    /* What a usable access token stands for, with its `expiresAt`, or null. */
+    func _active(string token): ?dict<string, any> {
+        let found = this._accessRecord(token);
+        if (found == null || (found["used"] as bool) || this.now() >= (found["expiresAt"] as int) || !this.grants.isLive(found["grantId"] as string)) {
+            return null;
+        }
+        let data = json.parse(found["data"] as string) as dict<string, any>;
+        if (this.client(data["clientId"] as string) == null) {
+            return null;
+        }
+        data["expiresAt"] = found["expiresAt"];
+        return data;
+    }
+}
+
+func bearerRefusal(int status, string code, string message): Reply {
+    return Reply(status, {"error": code, "error_description": message}, {
+        "WWW-Authenticate": "Bearer error=\"${code}\", error_description=\"${message}\"",
+    });
+}
+
+func scopesIn(dict<string, any> data): list<string> {
+    return [scope as string for scope in data["scopes"] as list<any>];
+}
+
+/* A token request may repeat the approved resource, but not name another. */
+func checkResource(clients.Client client, dict<string, any> form, dict<string, any> data): void {
+    ?string resource = requests.resourceOf(form, client);
+    if (resource != null && resource != data["resource"]) {
+        throw errors.OAuthError("invalid_target", "the user did not approve that resource");
     }
 }
 

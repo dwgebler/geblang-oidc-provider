@@ -34,6 +34,10 @@ func present(dict<string, any> opts): dict<string, any> {
     return out;
 }
 
+func answer(provider.Reply reply): transport.HttpReply {
+    return transport.HttpReply(reply.status, json.stringify(reply.body));
+}
+
 /* Carries geblang-auth's requests straight to the provider, and serves clients' own keys. */
 class Wire implements transport.Transport {
     any site = null;
@@ -52,8 +56,18 @@ class Wire implements transport.Transport {
         if (address == p.address("jwks")) {
             return transport.HttpReply(200, json.stringify(p.keys.jwks()));
         }
-        let reply = p.token(headers["Authorization"] ?? "", provider.parseForm(body));
-        return transport.HttpReply(reply.status, json.stringify(reply.body));
+        string authorization = headers["Authorization"] ?? "";
+        if (address == p.address("userinfo")) {
+            return answer(p.userinfo(authorization));
+        }
+        let form = provider.parseForm(body);
+        if (address == p.address("revoke")) {
+            return answer(p.revoke(authorization, form));
+        }
+        if (address == p.address("introspect")) {
+            return answer(p.introspect(authorization, form));
+        }
+        return answer(p.token(authorization, form));
     }
 }
 
@@ -87,6 +101,19 @@ class FlowTest extends test.Test {
             "clients": clients.ClientList([
                 clients.Client(present(opts)),
                 clients.Client({"id": "other", "authMethod": "none", "redirectUris": [CALLBACK]}),
+                clients.Client({
+                    "id": "third",
+                    "authMethod": "none",
+                    "redirectUris": [CALLBACK],
+                    "grants": ["refresh_token"],
+                }),
+                clients.Client({
+                    "id": "api",
+                    "authMethod": "client_secret_basic",
+                    "secret": SECRET,
+                    "grants": [],
+                    "introspects": [API],
+                }),
             ]),
             "keys": keys.KeyRing({
                 "store": keys.MemoryKeyStore(),
@@ -584,6 +611,273 @@ class FlowTest extends test.Test {
         this.assertEquals("Ada", claims["name"]);
         this.assertFalse((claims as dict<string, any>).contains("nonce"));
         this.assertFalse((claims as dict<string, any>).contains("events"));
+    }
+
+    /* ----- refresh ----- */
+
+    func refresh(string token, dict<string, any> extra = {}, ?string authorization = null): provider.Reply {
+        dict<string, any> form = {"grant_type": "refresh_token", "refresh_token": token};
+        for (name, value in extra) {
+            form[name] = value;
+        }
+        return this.site.token(authorization ?? this.basic(), form);
+    }
+
+    func offline(dict<string, any> client = {}): void {
+        client["grants"] = ["authorization_code", "refresh_token"];
+        this.build(client);
+    }
+
+    func userinfo(any token): string {
+        return this.outcome(this.site.userinfo("Bearer ${token}"));
+    }
+
+    @test
+    func aClientStaysSignedIn(): void {
+        this.assertEquals(null, this.signIn(this.client()).tokens.refreshToken);
+        this.offline();
+        let client = this.client();
+        let login = this.signIn(client);
+        string first = login.tokens.refreshToken as string;
+        this.now += 86400;
+        let next = client.oauth.refresh(first);
+        this.assertNotEquals(first, next.refreshToken);
+        this.assertEquals(["openid", "email"], next.scopes);
+        this.assertEquals("ada@example.test", client.userinfo(next.accessToken, "ada")["email"]);
+        let claims = crypt.jwtDecode(next.idToken as string)["payload"] as dict<string, any>;
+        this.assertFalse(claims.contains("nonce"));
+        this.assertEquals(START, claims["auth_time"]);
+        this.assertEquals(START + 86400, claims["iat"]);
+        client.oauth.refresh(next.refreshToken as string);
+    }
+
+    @test
+    func aRefreshTokenUsedTwiceEndsEverything(): void {
+        this.offline();
+        string first = this.exchange(this.code()).body["refresh_token"] as string;
+        let second = this.refresh(first).body;
+        this.assertEquals("200 ok", this.userinfo(second["access_token"]));
+        this.assertEquals("400 invalid_grant", this.outcome(this.refresh(first)));
+        this.assertEquals(
+            "400 invalid_grant",
+            this.outcome(this.refresh(second["refresh_token"] as string))
+        );
+        this.assertEquals("401 invalid_token", this.userinfo(second["access_token"]));
+    }
+
+    /* A thief's request ends the approval even when it would be refused anyway. */
+    @test
+    func reuseIsNoticedInAFaultyRequest(): void {
+        this.offline();
+        string first = this.exchange(this.code()).body["refresh_token"] as string;
+        string second = this.refresh(first).body["refresh_token"] as string;
+        this.assertEquals(
+            "400 invalid_grant",
+            this.outcome(this.refresh(first, {"scope": "admin"}))
+        );
+        this.assertEquals("400 invalid_grant", this.outcome(this.refresh(second)));
+    }
+
+    @test
+    func tokensEndWithTheirClient(): void {
+        this.build({"accessTokens": "opaque"});
+        string opaque = this.exchange(this.code()).body["access_token"] as string;
+        this.assertEquals("200 ok", this.userinfo(opaque));
+        this.build({"id": "renamed", "accessTokens": "opaque"});
+        this.assertEquals("401 invalid_token", this.userinfo(opaque));
+    }
+
+    @test
+    func onlyOneOfManyRefreshesWins(): void {
+        this.offline();
+        string token = this.exchange(this.code()).body["refresh_token"] as string;
+        list<any> waiting = [];
+        for (i in 1..8) {
+            waiting.push(async.run(func(): any { return this.refresh(token).status; }));
+        }
+        int won = 0;
+        for (task in waiting) {
+            won += async.await(task) == 200 ? 1 : 0;
+        }
+        this.assertTrue(won <= 1);
+    }
+
+    @test
+    func aFailedRefreshDoesNotSpendTheToken(): void {
+        this.offline({"resources": [API, API + "/two"]});
+        string token = this.exchange(this.code({"scope": "openid email", "resource": API})).body["refresh_token"] as string;
+        this.assertEquals(
+            "400 invalid_scope",
+            this.outcome(this.refresh(token, {"scope": "openid admin"}))
+        );
+        this.assertEquals(
+            "400 invalid_target",
+            this.outcome(this.refresh(token, {"resource": API + "/two"}))
+        );
+        this.assertEquals(
+            "400 invalid_request",
+            this.outcome(this.refresh(token, {"refresh_token": null}))
+        );
+        let users = this.users;
+        this.users = {};
+        this.assertEquals("400 invalid_grant", this.outcome(this.refresh(token)));
+        this.users = users;
+        let less = this.refresh(token, {"scope": "email", "resource": API}).body;
+        this.assertEquals("email", less["scope"]);
+        this.assertFalse(less.contains("id_token"));
+        this.assertEquals(
+            "openid email",
+            this.refresh(less["refresh_token"] as string).body["scope"]
+        );
+    }
+
+    @test
+    func refreshTokensAreBoundAndExpire(): void {
+        this.offline();
+        string token = this.exchange(this.code()).body["refresh_token"] as string;
+        this.assertEquals(
+            "400 unauthorized_client",
+            this.outcome(this.refresh(token, {"client_id": "other"}, ""))
+        );
+        this.assertEquals(
+            "400 invalid_grant",
+            this.outcome(this.refresh(token, {"client_id": "third"}, ""))
+        );
+        this.assertEquals("400 invalid_grant", this.outcome(this.refresh(token + "x")));
+        this.now += 30 * 86400 - 1;
+        let next = this.refresh(token);
+        this.assertEquals("200 ok", this.outcome(next));
+        this.now += 30 * 86400;
+        this.assertEquals(
+            "400 invalid_grant",
+            this.outcome(this.refresh(next.body["refresh_token"] as string))
+        );
+    }
+
+    @test
+    func aClientCannotKeepWhatItLost(): void {
+        this.offline();
+        string token = this.exchange(this.code({"scope": "openid email", "resource": API})).body["refresh_token"] as string;
+        this.offline({"resources": []});
+        this.assertEquals("400 invalid_target", this.outcome(this.refresh(token)));
+        this.offline({"scopes": ["openid"]});
+        this.assertEquals("openid", this.refresh(token).body["scope"]);
+        this.offline({"scopes": ["admin"]});
+        token = this.exchange(this.code({"scope": "admin"})).body["refresh_token"] as string;
+        this.offline();
+        this.assertEquals("400 invalid_scope", this.outcome(this.refresh(token)));
+    }
+
+    /* ----- userinfo, revocation and introspection ----- */
+
+    @test
+    func userinfoNeedsATokenForThisProvider(): void {
+        for (kind in ["jwt", "opaque"]) {
+            this.users = {"ada": {"email": "ada@example.test", "sub": "eve"}};
+            this.build({"accessTokens": kind});
+            let body = this.exchange(this.code({"scope": "openid email"})).body;
+            string token = body["access_token"] as string;
+            this.assertEquals(
+                {"sub": "ada", "email": "ada@example.test"},
+                this.site.userinfo("bearer " + token).body
+            );
+            this.assertEquals("401 invalid_token", this.userinfo(token + "x"));
+            this.assertEquals("401 invalid_token", this.userinfo(body["id_token"]));
+            this.assertEquals(
+                "401 invalid_token",
+                this.userinfo(this.exchange(this.code({"resource": API})).body["access_token"])
+            );
+            this.assertEquals(
+                "403 insufficient_scope",
+                this.userinfo(this.exchange(this.code({"scope": "email"})).body["access_token"])
+            );
+            this.users = {};
+            this.assertEquals("401 invalid_token", this.userinfo(token));
+            this.users = {"ada": {}};
+            this.now += 600;
+            this.assertEquals("401 invalid_token", this.userinfo(token));
+        }
+        this.assertEquals("Bearer", this.site.userinfo("").headers["WWW-Authenticate"]);
+        this.assertEquals("401 invalid_token", this.outcome(this.site.userinfo(this.basic())));
+        this.assertTrue(
+            this.site.userinfo("Bearer x").headers["WWW-Authenticate"].contains(
+                "error=\"invalid_token\""
+            )
+        );
+    }
+
+    @test
+    func forgedTokensAreNotLookedUp(): void {
+        string token = this.exchange(this.code()).body["access_token"] as string;
+        let claims = crypt.jwtDecode(token)["payload"] as dict<string, any>;
+        string forged = crypt.jwtSign(claims, crypt.generateRsaKey(2048), {
+            "alg": "RS256",
+            "typ": "at+jwt",
+        });
+        this.assertEquals("401 invalid_token", this.userinfo(forged));
+        this.assertEquals("401 invalid_token", this.userinfo(claims["jti"]));
+        this.assertEquals("401 invalid_token", this.userinfo(this.site.keys.sign(claims, "JWT")));
+        this.assertEquals("200 ok", this.userinfo(token));
+    }
+
+    @test
+    func clientsRevokeTheirOwnTokens(): void {
+        for (kind in ["jwt", "opaque"]) {
+            this.offline({"accessTokens": kind});
+            let client = this.client();
+            let tokens = this.signIn(client).tokens;
+            let stolen = this.site.revoke("", {"client_id": "other", "token": tokens.accessToken});
+            this.assertEquals("400 invalid_grant", this.outcome(stolen));
+            this.assertEquals("200 ok", this.userinfo(tokens.accessToken));
+            client.oauth.revoke(tokens.accessToken);
+            this.assertEquals("401 invalid_token", this.userinfo(tokens.accessToken));
+            client.oauth.revoke(tokens.accessToken);
+            client.oauth.revoke("unknown");
+            let next = client.oauth.refresh(tokens.refreshToken as string);
+            client.oauth.revoke(next.refreshToken as string, "access_token");
+            this.assertEquals("401 invalid_token", this.userinfo(next.accessToken));
+            this.assertEquals(
+                "400 invalid_grant",
+                this.outcome(this.refresh(next.refreshToken as string))
+            );
+        }
+        this.assertEquals("401 invalid_client", this.outcome(this.site.revoke("", {"token": "x"})));
+        this.assertEquals("400 invalid_request", this.outcome(this.site.revoke(this.basic(), {})));
+    }
+
+    @test
+    func apisAskAboutTheirOwnTokens(): void {
+        for (kind in ["jwt", "opaque"]) {
+            this.offline({"accessTokens": kind});
+            let client = this.client();
+            let tokens = this.signIn(client, {"resource": API}).tokens;
+            let api = this.client({"clientId": "api"}).oauth;
+            let access = bearer.IntrospectionVerifier(api, API).verify(tokens.accessToken);
+            this.assertEquals(
+                "ada app openid,email",
+                "${access.subject} ${access.clientId} ${access.scopes.join(",")}"
+            );
+            this.assertEquals(
+                START + 600,
+                (client.oauth.introspect(tokens.accessToken) as dict<string, any>)["exp"]
+            );
+            this.assertEquals(null, api.introspect(tokens.refreshToken as string));
+            this.assertEquals(null, api.introspect(this.signIn(client).tokens.accessToken));
+            this.assertEquals(
+                {"active": false},
+                this.site.introspect(this.basic("api"), {"token": "unknown"}).body
+            );
+            let users = this.users;
+            this.users = {};
+            this.assertEquals(null, api.introspect(tokens.accessToken));
+            this.users = users;
+            client.oauth.revoke(tokens.accessToken);
+            this.assertEquals(null, api.introspect(tokens.accessToken));
+        }
+        this.assertEquals(
+            "401 invalid_client",
+            this.outcome(this.site.introspect("", {"client_id": "other", "token": "x"}))
+        );
     }
 
     @test

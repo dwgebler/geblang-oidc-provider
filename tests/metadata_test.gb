@@ -1,0 +1,490 @@
+import crypt;
+import gebauth.errors as authErrors;
+import gebauth.oidc as oidc;
+import gebauth.transport as transport;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+import geboidc.grants as grants;
+import geboidc.keys as keys;
+import geboidc.metadata as metadata;
+import geboidc.provider as provider;
+import geboidc.requests as requests;
+import http;
+import json;
+import store;
+import test;
+
+const string ISSUER = "https://id.example";
+const string ID = "https://app.example.com/oauth/client.json";
+const string API = "https://mcp.example/api";
+const string SECRET = "a-client-secret-that-is-long-enough-0123456789";
+
+/* The clients' websites. */
+class Web implements transport.Transport {
+    store.Store seen = store.Store();
+    dict<string, any> pages = {};
+    int status = 200;
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        this.seen.incr(address);
+        if (this.status == 0) {
+            throw authErrors.AuthError("network_error", "unreachable");
+        }
+        let page = this.pages[address] ?? null;
+        return transport.HttpReply(
+            page == null ? 404 : this.status,
+            page instanceof string ? page as string : json.stringify(page)
+        );
+    }
+}
+
+/* geblang-auth, as the client, talking to the provider. */
+class Wire implements transport.Transport {
+    any site;
+
+    func Wire(any site) {
+        this.site = site;
+    }
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        if (address.contains("/.well-known/")) {
+            return transport.HttpReply(200, json.stringify(this.site.metadata()));
+        }
+        if (address.endsWith("/jwks")) {
+            return transport.HttpReply(200, json.stringify(this.site.keys.jwks()));
+        }
+        let reply = this.site.token(headers["Authorization"] ?? "", provider.parseForm(body));
+        return transport.HttpReply(reply.status, json.stringify(reply.body));
+    }
+}
+
+class MetadataTest extends test.Test {
+    int now = 1800000000;
+    Web web = Web();
+
+    /* The example in the MCP specification. */
+    func document(dict<string, any> extra = {}): dict<string, any> {
+        dict<string, any> out = {
+            "client_id": ID,
+            "client_name": "Example MCP Client",
+            "client_uri": "https://app.example.com",
+            "logo_uri": "https://app.example.com/logo.png",
+            "redirect_uris": ["http://127.0.0.1:3000/callback", "http://[::1]:3000/callback"],
+            "application_type": "native",
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        };
+        for (name, value in extra) {
+            out[name] = value;
+        }
+        return out;
+    }
+
+    func known(dict<string, any> extra = {}): metadata.MetadataClients {
+        dict<string, any> opts = {
+            "scopes": ["openid", "email"],
+            "resources": [API],
+            "transport": this.web,
+            "clock": func(): int { return this.now; },
+        };
+        for (name, value in extra) {
+            opts[name] = value;
+        }
+        return metadata.MetadataClients(opts);
+    }
+
+    func site(clients.ClientStore known): provider.Provider {
+        let clock = func(): int { return this.now; };
+        return provider.Provider({
+            "issuer": ISSUER,
+            "clients": known,
+            "keys": keys.KeyRing({
+                "store": keys.MemoryKeyStore(),
+                "encryptionSecrets": [SECRET],
+                "algorithms": ["ES256"],
+                "clock": clock,
+            }),
+            "grants": grants.MemoryGrantStore(),
+            "claims": func(string subject, list<string> scopes): any { return {}; },
+            "transport": this.web,
+            "publicTransport": this.web,
+            "clock": clock,
+        });
+    }
+
+    func refusal(callable work): errors.OAuthError {
+        try {
+            work();
+        } catch (errors.OAuthError e) {
+            return e;
+        }
+        return errors.OAuthError("none", "it was accepted", 200);
+    }
+
+    @test
+    func aClientIsReadFromItsAddress(): void {
+        this.web.pages[ID] = this.document({
+            "grant_types": [
+                "authorization_code",
+                "refresh_token",
+                "client_credentials",
+                clients.DEVICE_GRANT,
+            ],
+        });
+        let client = this.known().find(ID) as clients.Client;
+        this.assertEquals("Example MCP Client", client.name);
+        this.assertFalse(client.registered);
+        this.assertTrue(client.isPublic());
+        this.assertEquals(["authorization_code", "refresh_token"], client.grants);
+        this.assertEquals(["openid", "email"], client.scopes);
+        this.assertEquals([API], client.resources);
+        this.assertTrue(client.allowsRedirect("http://127.0.0.1:49152/callback"));
+        this.assertFalse(client.allowsRedirect("http://127.0.0.1:49152/other"));
+        this.assertTrue(client.canBeCopied("http://127.0.0.1:49152/callback"));
+        this.assertFalse(client.canBeCopied("https://app.example.com/cb"));
+    }
+
+    @test
+    func onlyPlainAddressesAreRead(): void {
+        let known = this.known();
+        for (id in [
+            "shop",
+            "http://app.example.com/client.json",
+            "https://app.example.com",
+            "https://app.example.com/",
+            "https://user@app.example.com/client.json",
+            "https://app.example.com/client.json#x",
+            "https://app.example.com/a/../client.json",
+            "https://app.example.com/./client.json",
+            "https://app.example.com/a/%2E%2e/client.json",
+            "https://app.example.com/a/..",
+            "https://app.example.com/a\\b",
+            "https://app.example.com/" + "a".repeat(2048),
+        ]) {
+            this.assertTrue(known.find(id) == null);
+        }
+        this.assertEquals([], this.web.seen.keys());
+        string id = "https://app.example.com/v1.2/..client?a=/../b";
+        this.web.pages[id] = this.document({"client_id": id});
+        this.assertEquals(id, (known.find(id) as clients.Client).id);
+    }
+
+    @test
+    func badDocumentsAreRefused(): void {
+        let key = crypt.jwk(crypt.generateEcKey());
+        for (message, extra in {
+            "not the document's address": {"client_id": "https://APP.example.com/oauth/client.json"},
+            "must not contain a secret": {"client_secret": "x"},
+            "contain a secret": {"client_secret_expires_at": 0},
+            "authenticate with a secret": {"token_endpoint_auth_method": "client_secret_post"},
+            "with a secret": {
+                "token_endpoint_auth_methods_supported": ["none", "client_secret_jwt"],
+            },
+            "names no way": {"token_endpoint_auth_method": ["none"]},
+            "no way to authenticate": {"token_endpoint_auth_methods_supported": ["tls_client_auth"]},
+            "must be a list": {"redirect_uris": "https://app.example.com/cb"},
+            "a list of strings": {"redirect_uris": [1]},
+            "no redirect_uris": {
+                "redirect_uris": ["javascript:alert(1)", "http://app.example.com/cb"],
+            },
+            "needs either jwks": {"token_endpoint_auth_method": "private_key_jwt"},
+            "either jwks": {"jwks": {"keys": [{"kty": "oct", "k": "x"}]}},
+            "public keys only": {"jwks": {"keys": [{...key, "d": "x"}]}},
+            "with public keys": {"jwks": "x"},
+            "needs either": {"jwks": {"keys": [key]}, "jwks_uri": "https://app.example.com/keys"},
+            "or an https jwks_uri": {
+                "token_endpoint_auth_method": "private_key_jwt",
+                "jwks_uri": "http://localhost/keys",
+            },
+            "https jwks_uri": {
+                "token_endpoint_auth_method": "private_key_jwt",
+                "jwks_uri": "https://app.example.com/keys",
+                "jwks": {"keys": [key]},
+            },
+        }) {
+            this.web.pages[ID] = this.document(extra);
+            let e = this.refusal(func(): void {
+                this.known().find(ID);
+            });
+            this.assertEquals("invalid_client 400", "${e.code} ${e.status}");
+            this.assertTrue(e.message.contains(message));
+        }
+        for (page in ["[]", "<html>", ""]) {
+            this.web.pages[ID] = page;
+            this.assertTrue(this.refusal(func(): void {
+                this.known().find(ID);
+            }).message.contains("not a JSON object"));
+        }
+        this.web.pages[ID] = this.document();
+        for (status in [201, 301, 302, 404]) {
+            this.web.status = status;
+            this.assertEquals("invalid_client", this.refusal(func(): void {
+                this.known().find(ID);
+            }).code);
+        }
+    }
+
+    @test
+    func addressesThatCannotBeUsedAreLeftOut(): void {
+        this.web.pages[ID] = this.document({
+            "redirect_uris": ["editor://callback", "https://app.example.com/cb"],
+            "client_name": "  Ex\nam\u{202E}ple\u{200B}  ",
+        });
+        let client = this.known().find(ID) as clients.Client;
+        this.assertEquals(["https://app.example.com/cb"], client.redirectUris);
+        this.assertEquals("Example", client.name);
+        for (name in [null, 5, " \n"]) {
+            this.web.pages[ID] = this.document({"client_name": name});
+            this.assertEquals("app.example.com", (this.known().find(ID) as clients.Client).name);
+        }
+        this.web.pages[ID] = this.document({"client_name": "x".repeat(500)});
+        this.assertEquals(80, (this.known().find(ID) as clients.Client).name.length());
+    }
+
+    @test
+    func documentsAreReadAgainNowAndThen(): void {
+        let known = this.known();
+        this.web.pages[ID] = this.document();
+        known.find(ID);
+        this.web.pages[ID] = this.document({"client_name": "New name"});
+        this.now += 899;
+        this.assertEquals("Example MCP Client", known.find(ID)?.name);
+        this.assertEquals(1, this.web.seen.get(ID));
+        this.now += 1;
+        this.assertEquals("New name", known.find(ID)?.name);
+        /* While its website is down, a known client goes on for a day. */
+        int readAt = this.now;
+        for (status in [0, 429, 500]) {
+            this.web.status = status;
+            this.now += 900;
+            int before = this.web.seen.get(ID) as int;
+            this.assertEquals("New name", known.find(ID)?.name);
+            this.assertEquals("New name", known.find(ID)?.name);
+            this.assertEquals(before + 1, this.web.seen.get(ID));
+        }
+        this.now = readAt + 86400;
+        let e = this.refusal(func(): void {
+            known.find(ID);
+        });
+        this.assertEquals("temporarily_unavailable 503", "${e.code} ${e.status}");
+        /* Neither failures nor bad documents are remembered, and a bad one replaces what was known. */
+        this.web.status = 200;
+        this.assertEquals("New name", known.find(ID)?.name);
+        this.now += 900;
+        this.web.pages[ID] = "{}";
+        this.assertEquals("invalid_client", this.refusal(func(): void {
+            known.find(ID);
+        }).code);
+        this.web.status = 500;
+        this.assertEquals(503, this.refusal(func(): void {
+            known.find(ID);
+        }).status);
+        this.web.status = 200;
+        this.web.pages[ID] = this.document();
+        this.assertEquals("Example MCP Client", known.find(ID)?.name);
+    }
+
+    @test
+    func strangersCannotFillTheMemory(): void {
+        let known = this.known();
+        for (i in 1..1001) {
+            string id = "https://app.example.com/${i}";
+            this.web.pages[id] = this.document({"client_id": id});
+            known.find(id);
+        }
+        this.assertEquals(1, known._known.keys().length());
+    }
+
+    @test
+    func yourOwnClientsComeFirstAndHostsCanBeRefused(): void {
+        let own = clients.Client({
+            "id": ID,
+            "name": "Ours",
+            "authMethod": "none",
+            "redirectUris": ["https://app.example.com/cb"],
+        });
+        store.Store asked = store.Store();
+        let known = this.known({
+            "clients": clients.ClientList([own]),
+            "allows": func(string host): bool {
+                asked.set("host", host);
+                return host == "good.example";
+            },
+        });
+        this.assertEquals("Ours", known.find(ID)?.name);
+        this.assertFalse(asked.has("host"));
+        this.assertTrue(this.refusal(func(): void {
+            known.find("https://EVIL.example:8443/c");
+        }).message.contains("evil.example are not accepted"));
+        this.assertEquals("evil.example", asked.get("host"));
+        this.assertEquals([], this.web.seen.keys());
+        this.web.pages["https://good.example/c"] = this.document({
+            "client_id": "https://good.example/c",
+        });
+        this.assertEquals("https://good.example/c", known.find("https://good.example/c")?.id);
+    }
+
+    @test
+    func optionsAreChecked(): void {
+        for (message, extra in {
+            "unknown option": {"scope": []},
+            "clients must be": {"clients": []},
+            "allows must be": {"allows": "example.com"},
+            "not a valid scope": {"scopes": ["a b"]},
+            "resource": {"resources": ["nowhere"]},
+        }) {
+            this.assertThrowsOf(func(): void {
+                this.known(extra);
+            }, "ValueError", message);
+        }
+    }
+
+    func signIn(provider.Provider site, dict<string, any> opts): oidc.Login {
+        let client = oidc.discover(ISSUER, {
+            "clientId": ID,
+            "redirectUri": "https://app.example.com/cb",
+            "scopes": ["openid"],
+            "transport": Wire(site),
+            "clock": func(): int { return this.now; },
+            ...opts,
+        });
+        let start = client.begin();
+        let request = site.authorize(provider.parseForm(start.url.split("?")[1] as string));
+        let user = requests.SignIn("ada", this.now, [], "browser");
+        /* Always asked, whatever they agreed to before. */
+        this.assertEquals("consent", site.next(request, user, true).kind);
+        return client.finish(
+            start.flow,
+            provider.parseForm(site.approve(request, user).split("?")[1] as string)
+        );
+    }
+
+    @test
+    func aClientNobodyRegisteredSignsAUserIn(): void {
+        string key = crypt.generateEcKey();
+        this.web.pages[ID] = this.document({
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code", "refresh_token"],
+        });
+        let site = this.site(this.known());
+        this.assertEquals(true, site.metadata()["client_id_metadata_document_supported"]);
+        this.assertEquals(
+            false,
+            this.site(clients.ClientList([])).metadata()["client_id_metadata_document_supported"]
+        );
+        let login = this.signIn(site, {});
+        this.assertEquals("ada", login.subject);
+        /* The same client with a key, first in the document and then at an address of its own. */
+        for (where in [{"jwks": crypt.jwks([crypt.publicKey(key)])}, {"jwks_uri": "https://app.example.com/keys"}]) {
+            this.web.pages["https://app.example.com/keys"] = crypt.jwks([crypt.publicKey(key)]);
+            this.web.pages[ID] = this.document({
+                "redirect_uris": ["https://app.example.com/cb"],
+                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+                ...where,
+            });
+            site = this.site(this.known());
+            this.assertEquals(
+                "ada",
+                this.signIn(site, {"authMethod": "private_key_jwt", "privateKey": key, "signingAlg": "ES256"}).subject
+            );
+            let reply = site.token("", {"client_id": ID, "grant_type": "authorization_code"});
+            this.assertEquals("invalid_client", reply.body["error"]);
+        }
+    }
+
+    @test
+    func aClientThatCannotBeReadIsNotTrusted(): void {
+        this.web.pages[ID] = this.document({"redirect_uris": ["https://app.example.com/cb"]});
+        let site = this.site(this.known());
+        let login = this.signIn(site, {});
+        string bearer = "Bearer " + login.tokens.accessToken;
+        this.assertEquals(200, site.userinfo(bearer).status);
+        /* Its website is down for longer than a day, seen by a server that has just started. */
+        this.now += 300;
+        let known = site.clients as metadata.MetadataClients;
+        known._known.delete(ID);
+        this.web.status = 500;
+        this.assertEquals(503, site.userinfo(bearer).status);
+        this.assertEquals(
+            503,
+            site.token("", {"client_id": ID, "grant_type": "refresh_token"}).status
+        );
+        let user = requests.SignIn("ada", this.now, [], "browser");
+        this.assertEquals("", site.logout({"id_token_hint": login.tokens.idToken}, user).redirect);
+        let notices = site.signOut(user);
+        this.assertEquals(1, notices.length());
+        this.assertFalse(site.deliver(notices[0]));
+        /* Its document is now wrong. */
+        this.web.status = 200;
+        this.web.pages[ID] = "{}";
+        this.assertEquals(401, site.userinfo(bearer).status);
+        let e = this.refusal(func(): void {
+            site.authorize({"client_id": ID, "redirect_uri": "https://app.example.com/cb"});
+        });
+        this.assertEquals("invalid_client ", "${e.code} ${e.redirect}");
+    }
+
+    /* Real requests: a stranger's addresses must not reach this machine, and a registered client's may. */
+    @test
+    func strangersCannotReachPrivateNetworks(): void {
+        store.Store hits = store.Store();
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> request): any {
+            hits.incr("hits");
+            return http.response("");
+        });
+        defer http.close(server);
+        string address = "http://" + http.serverAddr(server) + "/x";
+        for (registered in [false, true]) {
+            for (method in ["none", "private_key_jwt"]) {
+                let site = provider.Provider({
+                    "issuer": ISSUER,
+                    "clients": clients.ClientList([
+                        clients.Client({
+                            "id": "app",
+                            "authMethod": method,
+                            "jwksUri": method == "none" ? null : address,
+                            "redirectUris": ["https://app.example.com/cb"],
+                            "backchannelLogoutUri": address,
+                            "registered": registered,
+                        }),
+                    ]),
+                    "keys": keys.KeyRing({
+                        "store": keys.MemoryKeyStore(),
+                        "encryptionSecrets": [SECRET],
+                        "algorithms": ["ES256"],
+                    }),
+                    "grants": grants.MemoryGrantStore(),
+                    "claims": func(string subject, list<string> scopes): any { return {}; },
+                });
+                int before = (hits.get("hits") ?? 0) as int;
+                if (method == "none") {
+                    this.assertEquals(
+                        registered,
+                        site.deliver({"clientId": "app", "subject": "ada", "sid": ""})
+                    );
+                } else {
+                    string assertion = crypt.jwtSign(
+                        {
+                            "iss": "app",
+                            "sub": "app",
+                            "aud": ISSUER,
+                            "jti": "1",
+                            "exp": site.now() + 60,
+                        },
+                        crypt.generateEcKey(),
+                        {"alg": "ES256"}
+                    );
+                    site.token("", {
+                        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                        "client_assertion": assertion,
+                    });
+                }
+                this.assertEquals(registered, (hits.get("hits") ?? 0) as int > before);
+            }
+        }
+        this.assertThrowsOf(func(): void {
+            metadata.publicTransport().send("GET", address, {}, "");
+        }, "AuthError", "");
+    }
+}

@@ -1,0 +1,246 @@
+module geboidc.metadata;
+import async;
+import gebauth.errors as authErrors;
+import gebauth.support as support;
+import gebauth.transport as transport;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+import store;
+
+/* An https address with a path, and no user name or fragment. */
+const string ADDRESS = "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[!$-;=?-\\[\\]^-~]+$";
+const string DOT_SEGMENT = "(?i)^[^?]*/(\\.|%2e){1,2}([/?]|$)";
+/* Strangers choose what is fetched, so it must be quick and small. */
+const int TIMEOUT_MS = 5000;
+const int MAX_BYTES = 16384;
+const int MAX_NAME = 80;
+/* At most this many clients are remembered. */
+const int MAX_CACHED = 1000;
+/* How long a known client is kept while its address does not answer. */
+const int KEEP_SECONDS = 86400;
+const int RETRY_SECONDS = 60;
+/* The device flow is left out because anyone could send a user a code, and a client's own token because no user approves it. */
+const list<string> GRANTS = ["authorization_code", "refresh_token"];
+
+/** A transport for addresses that strangers choose: it does not reach private networks. */
+export func publicTransport(): transport.Transport {
+    return transport.HttpTransport({
+        "timeoutMs": TIMEOUT_MS,
+        "maxResponseBytes": MAX_BYTES,
+        "blockPrivateNetworks": true,
+    });
+}
+
+/**
+ * Clients that describe themselves (OAuth Client ID Metadata Documents), as
+ * MCP clients do. Their id is an https address, and the document there says
+ * what they are called and where users return to. Options:
+ *
+ * - `clients`: a `ClientStore` with the clients you registered yourself. It is asked first.
+ * - `scopes`, `resources`: what any such client may ask for. Default "openid", and no APIs.
+ * - `allows`: `func(string host): bool`, to accept only some hosts. By default all.
+ * - `cacheSeconds`: how long a document is used before it is read again. Default 900.
+ * - `transport`: default `publicTransport()`. Your own must also refuse private networks.
+ * - `clock`: for tests.
+ *
+ * Create it once and share it.
+ */
+export class MetadataClients implements clients.ClientStore {
+    ?clients.ClientStore own;
+    list<string> scopes;
+    list<string> resources;
+    ?callable allows;
+    int cacheSeconds;
+    transport.Transport _carrier;
+    callable _clock;
+    store.Store _known;
+
+    func MetadataClients(dict<string, any> opts = {}) {
+        support.checkOptions("MetadataClients", opts, [
+            "clients",
+            "scopes",
+            "resources",
+            "allows",
+            "cacheSeconds",
+            "transport",
+            "clock",
+        ]);
+        let own = opts["clients"] ?? null;
+        if (own != null && !(own instanceof clients.ClientStore)) {
+            throw ValueError("MetadataClients: clients must be a ClientStore");
+        }
+        this.own = own as ?clients.ClientStore;
+        this.scopes = support.stringsOption("MetadataClients", opts, "scopes", ["openid"]);
+        this.resources = support.stringsOption("MetadataClients", opts, "resources", []);
+        /* Reports a bad scope or resource now, and not when the first client arrives. */
+        clients.Client({
+            "id": "check",
+            "authMethod": "none",
+            "grants": [],
+            "scopes": this.scopes,
+            "resources": this.resources,
+        });
+        let allows = opts["allows"] ?? null;
+        if (allows != null && !(allows instanceof callable)) {
+            throw ValueError("MetadataClients: allows must be a function");
+        }
+        this.allows = allows as ?callable;
+        this.cacheSeconds = support.intOption("MetadataClients", opts, "cacheSeconds", 900, 1);
+        this._carrier = (opts["transport"] ?? null) == null ? publicTransport() : transport.transportOption("MetadataClients", opts);
+        this._clock = support.clockOption("MetadataClients", opts);
+        this._known = store.Store();
+    }
+
+    /**
+     * A client you registered, or the one described at the address `id`. Null
+     * when `id` is neither. Throws `errors.OAuthError` when the document cannot
+     * be used, with status 503 when trying again later may help.
+     */
+    func find(string id): ?clients.Client {
+        let registered = this.own?.find(id);
+        if (registered != null) {
+            return registered;
+        }
+        if (id.length() > clients.MAX_ID || !id.matchesRegex(ADDRESS) || id.matchesRegex(DOT_SEGMENT)) {
+            return null;
+        }
+        if (this.allows != null && async.call(this.allows as callable, clients.hostOf(id)) != true) {
+            throw refused("clients from ${clients.hostOf(id)} are not accepted here");
+        }
+        int now = (this._clock)() as int;
+        let known = this._known.get(id) as ?dict<string, any>;
+        if (known != null && now < (known["until"] as int)) {
+            return clients.Client(known["client"] as dict<string, any>);
+        }
+        try {
+            let client = this._read(id);
+            this._remember(id, client, now, now + this.cacheSeconds);
+            return client;
+        } catch (errors.OAuthError e) {
+            if (e.status != 503) {
+                this._known.delete(id);
+                throw e;
+            }
+            if (known == null || now >= (known["readAt"] as int) + KEEP_SECONDS) {
+                throw e;
+            }
+            let client = clients.Client(known["client"] as dict<string, any>);
+            this._remember(id, client, known["readAt"] as int, now + RETRY_SECONDS);
+            return client;
+        }
+    }
+
+    func _remember(string id, clients.Client client, int readAt, int until): void {
+        if (!this._known.has(id)) {
+            let ids = this._known.keys();
+            if (ids.length() >= MAX_CACHED) {
+                for (old in ids) {
+                    this._known.delete(old);
+                }
+            }
+        }
+        this._known.set(id, {"client": client.toDict(), "readAt": readAt, "until": until});
+    }
+
+    func _read(string id): clients.Client {
+        int status = 503;
+        string body = "";
+        try {
+            let reply = this._carrier.send("GET", id, {"Accept": "application/json"}, "");
+            status = reply.status;
+            body = reply.body;
+        } catch (authErrors.AuthError e) {
+            /* No answer. Private networks and oversized documents end up here too. */
+        }
+        if (status == 429 || status >= 500) {
+            throw errors.OAuthError("temporarily_unavailable", "the client's metadata document could not be read; try again later", 503);
+        }
+        if (status != 200) {
+            throw refused("the client's metadata document answered with status ${status}, not 200");
+        }
+        let document = support.parseObject(body);
+        if (document == null) {
+            throw refused("the client's metadata document is not a JSON object");
+        }
+        return this._build(id, document);
+    }
+
+    func _build(string id, dict<string, any> document): clients.Client {
+        if (document["client_id"] != id) {
+            throw refused("client_id in the client's metadata document is not the document's address");
+        }
+        if (document.contains("client_secret") || document.contains("client_secret_expires_at")) {
+            throw refused("the client's metadata document must not contain a secret");
+        }
+        /* Only addresses this package accepts anywhere. The others would never match. */
+        list<string> targets = strings(document, "redirect_uris").filter(clients.isRedirectAddress);
+        if (targets.isEmpty()) {
+            throw refused("the client's metadata document has no redirect_uris that can be used here");
+        }
+        list<string> grants = document.contains("grant_types") ? strings(document, "grant_types") : ["authorization_code"];
+        dict<string, any> opts = {
+            "id": id,
+            "name": nameOf(document, id),
+            "authMethod": methodOf(document),
+            "redirectUris": targets,
+            "grants": GRANTS.filter(func(string grant): bool { return grants.contains(grant); }),
+            "scopes": this.scopes,
+            "resources": this.resources,
+            "registered": false,
+        };
+        let keys = document["jwks"] ?? null;
+        let keysAt = document["jwks_uri"] ?? null;
+        try {
+            if (keys != null) {
+                clients.publicKeys(keys as dict<string, any>);
+            }
+            if (keys != null && keysAt != null) {
+                throw ValueError("both");
+            }
+            if (opts["authMethod"] == "private_key_jwt") {
+                if (keysAt != null && !(keysAt as string).startsWith("https://")) {
+                    throw ValueError("not https");
+                }
+                opts["jwks"] = keys;
+                opts["jwksUri"] = keysAt;
+            }
+            return clients.Client(opts);
+        } catch (Error e) {
+            throw refused("the client's metadata document needs either jwks, with public keys only, or an https jwks_uri");
+        }
+    }
+}
+
+func refused(string message): errors.OAuthError {
+    return errors.OAuthError("invalid_client", message);
+}
+
+func strings(dict<string, any> document, string name): list<string> {
+    let values = document[name] ?? null;
+    if (!(values instanceof list) || (values as list<any>).any(func(any value): bool { return !(value instanceof string); })) {
+        throw refused("${name} in the client's metadata document must be a list of strings");
+    }
+    return [value as string for value in values as list<any>];
+}
+
+/* What the client calls itself, without line breaks or invisible characters. */
+func nameOf(dict<string, any> document, string id): string {
+    let given = document["client_name"] ?? null;
+    string name = given instanceof string ? (given as string).replaceRegex("[\\p{C}\\p{Zl}\\p{Zp}]", "").trim() : "";
+    return name.isEmpty() ? clients.hostOf(id) : (name.length() > MAX_NAME ? name.substring(0, MAX_NAME) : name);
+}
+
+/* The strongest method the client names. Without one it has none; the usual default is a secret, which it cannot have. */
+func methodOf(dict<string, any> document): string {
+    string plural = "token_endpoint_auth_methods_supported";
+    list<string> named = document.contains(plural) ? strings(document, plural) : ["${document["token_endpoint_auth_method"] ?? "none"}"];
+    if (named.any(func(string method): bool { return method.startsWith("client_secret_"); })) {
+        throw refused("a client with a metadata document cannot authenticate with a secret");
+    }
+    for (method in ["private_key_jwt", "none"]) {
+        if (named.contains(method)) {
+            return method;
+        }
+    }
+    throw refused("the client names no way to authenticate that is supported here");
+}

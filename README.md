@@ -7,13 +7,14 @@ no framework dependency. To sign in *with* a provider, use
 | Module | What it does |
 |---|---|
 | `geboidc.clients` | The apps that may ask for tokens |
+| `geboidc.metadata` | Clients that describe themselves, such as MCP clients |
 | `geboidc.keys` | Signing keys: created, rotated and stored encrypted |
 | `geboidc.provider` | The provider: discovery, sign-in requests and tokens |
 | `geboidc.requests` | A checked sign-in request, and who is signed in |
 | `geboidc.grants` | Storage for codes and tokens |
 | `geboidc.errors` | Refused requests |
 
-**Status:** in development, not yet released. The protocol is complete for clients you register yourself.
+**Status:** in development, not yet released. The protocol is complete.
 Needs Geblang 1.55.2 or later.
 
 ## Install
@@ -230,6 +231,44 @@ an account. `site.disconnect(userId, clientId)` does it for one app. Both return
 - **Redirect addresses** must match exactly. They can be `https`, `http` on this machine (`localhost`, `127.0.0.1` or `[::1]`,
   where any port is accepted), or an app's own scheme if it contains a dot, such as `com.example.app:/callback`.
 - **`skipConsent`** is for your own apps. It is refused where another program could pass itself off as the app.
+
+## Clients that describe themselves
+
+MCP clients such as Claude Code and VS Code can sign in without being registered first. Their client ID is an `https` address, and the
+provider reads the client's name and redirect addresses from the document there (OAuth Client ID Metadata Documents). Turn it on by
+wrapping your clients:
+
+```gb
+import geboidc.metadata as metadata;
+
+let known = metadata.MetadataClients({
+    "clients": clients.ClientList([]),      # your own, asked first
+    "scopes": ["openid", "email"],
+    "resources": ["https://mcp.example.com"],
+});
+```
+
+Pass it to the provider as `clients`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `clients` | none | A `ClientStore` with the clients you registered |
+| `scopes`, `resources` | `openid`, none | What **any** such client may ask a user for |
+| `allows` | every host | `func(string host): bool`, to accept only some |
+| `cacheSeconds` | 900 | How long a document is used before it is read again |
+| `transport` | `metadata.publicTransport()` | How documents are read |
+
+- **Anyone can be such a client.** Users are asked every time, even if they agreed before. Show them `clients.hostOf(request.client.id)`,
+  because the client chose its own name.
+- **Warn them** when `request.client.canBeCopied(request.redirectUri)` is true and the client is not registered. The user then returns to a
+  program on their own computer, and any program there could pretend to be this one.
+- **Do not load the client's logo** in your page. The provider ignores it.
+- They can use codes and refresh tokens, but not devices, client credentials or shared secrets.
+- Strangers choose which addresses are read, so private networks are refused, redirects are not followed, and time and size are limited.
+  The provider reads these clients' keys the same way; its `publicTransport` option replaces that. A transport of your own must
+  refuse private networks too. If your server uses an HTTP proxy, make the proxy refuse them as well.
+- If a client's website stops answering, a client already known keeps working for a day.
+- The caching instructions of the client's website are not followed; `cacheSeconds` decides alone.
 
 ## Signing keys
 

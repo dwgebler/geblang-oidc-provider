@@ -15,6 +15,8 @@ const string ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-b
 const int LEEWAY = 60;
 /* Each assertion is remembered until it expires, so that it works once. */
 const int MAX_ASSERTION_SECONDS = 3600;
+/* Clients that describe themselves can name any number of addresses. */
+const int MAX_KEY_SETS = 1000;
 
 func refused(): errors.OAuthError {
     return errors.OAuthError("invalid_client", "the client could not be authenticated", 401);
@@ -27,15 +29,17 @@ export class ClientAuthenticator {
     list<string> _audiences;
     callable _clock;
     transport.Transport _carrier;
+    transport.Transport _publicCarrier;
     /* A KeySet per address. Requests that copy everything else still share a store. */
     store.Store _keySets;
 
-    func ClientAuthenticator(callable find, grants.GrantStore grants, list<string> audiences, callable clock, transport.Transport carrier) {
+    func ClientAuthenticator(callable find, grants.GrantStore grants, list<string> audiences, callable clock, transport.Transport carrier, transport.Transport publicCarrier) {
         this._find = find;
         this._grants = grants;
         this._audiences = audiences;
         this._clock = clock;
         this._carrier = carrier;
+        this._publicCarrier = publicCarrier;
         this._keySets = store.Store();
     }
 
@@ -121,7 +125,17 @@ export class ClientAuthenticator {
     func _verify(clients.Client client, string assertion, dict<string, any> checks): dict<string, any> {
         if (client.jwks == null) {
             string address = client.jwksUri;
-            let known = this._keySets.get(address) ?? this._keySets.getOrSet(address, jwks.KeySet(address, {"transport": this._carrier, "clock": this._clock}));
+            /* Kept apart, so that a stranger's address is never read as if you had chosen it. */
+            string key = "${client.registered} ${address}";
+            if (!this._keySets.has(key) && this._keySets.keys().length() >= MAX_KEY_SETS) {
+                for (old in this._keySets.keys()) {
+                    this._keySets.delete(old);
+                }
+            }
+            let known = this._keySets.get(key) ?? this._keySets.getOrSet(key, jwks.KeySet(address, {
+                "transport": client.registered ? this._carrier : this._publicCarrier,
+                "clock": this._clock,
+            }));
             return (known as jwks.KeySet).verify(assertion, checks);
         }
         let head = jwt.header(assertion);

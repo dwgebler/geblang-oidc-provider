@@ -28,7 +28,7 @@ const list<string> OPTIONS = [
 ];
 const int MIN_SECRET = 32;
 /* Ids can be web addresses, for clients that describe themselves. */
-const int MAX_ID = 2048;
+export const int MAX_ID = 2048;
 /* Patterns, not url.parse, which drops a user name before the host without saying so. */
 const string REST = "([/?][!$-;=?-\\[\\]^-~]*)?$";
 const string HTTPS = "^https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?" + REST;
@@ -181,7 +181,7 @@ export class Client {
         if (!this.registered) {
             throw ValueError("Client: skipConsent needs a registered client");
         }
-        if (this.isPublic() && this.redirectUris.any(func(string address): bool { return !address.startsWith("https://"); })) {
+        if (this.redirectUris.any(func(string address): bool { return this.canBeCopied(address); })) {
             throw ValueError("Client: skipConsent needs https redirect addresses, or a client that can prove who it is");
         }
     }
@@ -189,6 +189,15 @@ export class Client {
     /** Whether the client has no way to prove who it is. */
     func isPublic(): bool {
         return this.authMethod == "none";
+    }
+
+    /**
+     * Whether another program on the user's machine could pass itself off as
+     * this client when users return to `redirectUri`. Warn users then, unless
+     * you registered the client and trust it.
+     */
+    func canBeCopied(string redirectUri): bool {
+        return this.isPublic() && !redirectUri.startsWith("https://");
     }
 
     func checkSecret(string secret): bool {
@@ -243,7 +252,9 @@ export class Client {
 
 /**
  * Finds clients. `id` comes from the request, so treat it as user input.
- * A store may return a client nobody registered, with `registered` false.
+ * A store may return a client nobody registered, with `registered` false. It
+ * may throw `errors.OAuthError` to refuse one, with status 503 when trying
+ * again later may help.
  */
 export interface ClientStore {
     func find(string id): ?Client;
@@ -275,8 +286,13 @@ export func requireScope(string label, string scope): void {
 }
 
 /** An https address, one on this machine, or an app's own scheme such as com.example.app:/callback. */
-func isRedirectAddress(string address): bool {
+export func isRedirectAddress(string address): bool {
     return address.matchesRegex(HTTPS) || address.matchesRegex(LOOPBACK) || address.matchesRegex(APP_SCHEME);
+}
+
+/** The host in an https address, in lower case and without its port. */
+export func hostOf(string address): string {
+    return address.replaceRegex("^https?://([^/?]*?)(:[0-9]+)?([/?].*)?$", "$1").lower();
 }
 
 func requireServerAddress(string name, string address): void {
@@ -297,7 +313,7 @@ func oneOf(string name, string value, list<string> allowed): void {
 }
 
 /* Refuses private and shared keys, which would otherwise end up in a database. */
-func publicKeys(dict<string, any> document): dict<string, any> {
+export func publicKeys(dict<string, any> document): dict<string, any> {
     let keys = document["keys"] ?? null;
     if (!(keys instanceof list) || (keys as list<any>).isEmpty()) {
         throw ValueError("Client: jwks must have a list of keys");

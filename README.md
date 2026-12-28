@@ -13,7 +13,7 @@ no framework dependency. To sign in *with* a provider, use
 | `geboidc.grants` | Storage for codes and tokens |
 | `geboidc.errors` | Refused requests |
 
-**Status:** in development, not yet released. Everything but logout works. Clients must be registered by you.
+**Status:** in development, not yet released. The protocol is complete for clients you register yourself.
 Needs Geblang 1.55.2 or later.
 
 ## Install
@@ -87,8 +87,9 @@ try {
 }
 ```
 
-- `user` is `requests.SignIn(id, signedInAt, ["pwd"])`, or null when nobody is signed in. The ID must be permanent, and must not be
-  an email address.
+- `user` is `requests.SignIn(id, signedInAt, ["pwd"], sessionId)`, or null when nobody is signed in. The ID must be permanent, and must
+  not be an email address. `sessionId` names this browser's session at your site and stays the same until the user signs out. Clients
+  see only a hash of it. Without it, signing out cannot reach them.
 - For "login", have the user sign in even if they already are: the client asked for that. Then use the new sign-in time.
 - `consented` is whether this user agreed before to give this client `request.scopes` and `request.resource`. You store that.
 - Protect the consent form against CSRF, and forbid showing it in a frame.
@@ -180,6 +181,45 @@ clients.Client({
     "introspects": ["https://orders.example.com"],
 });
 ```
+
+## Logout
+
+### When a user signs out of your site
+
+Whatever made them sign out, call `signOut` with the same `SignIn`, then tell the clients in the background:
+
+```gb
+for (notice in site.signOut(user)) {
+    # In a job queue, or async.run. False means the client did not confirm, so try again later.
+    site.deliver(notice);
+}
+```
+
+This ends the refresh tokens the session gave out. Two kinds survive: those of devices, and those of clients that were granted the
+`offline_access` scope. Offer that scope to apps that must keep working after the user leaves, by listing it in `scopes`.
+
+Clients hear about a logout if they have a `backchannelLogoutUri`, for up to 30 days after sign-in. Set `sessionSeconds` if sessions at
+your site can last longer.
+
+### When a client asks for it
+
+Serve `GET` and `POST` at `/oauth2/logout`:
+
+```gb
+let request = site.logout(params, user);
+if (request.confirm) {
+    # Ask "Do you want to sign out?" and keep `params`. Any site can send users here.
+}
+# Then end your own session, call signOut as above, and go to
+# request.redirect, or to a page of your own if that is empty.
+```
+
+It throws `errors.OAuthError` for a bad request. Show an error page then, and do not redirect.
+
+### When access must end everywhere
+
+`site.disconnect(userId)` ends every approval the user has given, on every device. Call it after a password reset, or when you disable
+an account. `site.disconnect(userId, clientId)` does it for one app. Both return notices to deliver.
 
 ## Clients
 

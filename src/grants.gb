@@ -11,7 +11,10 @@ import store;
  * empty), `data` (JSON text) and `expiresAt` (Unix seconds).
  */
 export interface GrantStore {
-    /** Records a grant: `id`, `clientId`, `subject` and `createdAt`. */
+    /**
+     * Records a grant: `id`, `clientId`, `subject`, `session` (may be empty),
+     * `offline` (a bool) and `createdAt`.
+     */
     func start(dict<string, any> grant): void;
 
     /** Saves a token record. False when its `key` exists. */
@@ -32,6 +35,9 @@ export interface GrantStore {
 
     /** Whether a grant exists and has not ended. */
     func isLive(string grantId): bool;
+
+    /** A user's grants that have not ended, as given to `start`. */
+    func forUser(string subject): list<dict<string, any>>;
 
     /** Deletes records that expired before `time`, and grants with no records left. */
     func purge(int time): void;
@@ -77,6 +83,16 @@ export class MemoryGrantStore implements GrantStore {
 
     func isLive(string grantId): bool {
         return this._grants.has(grantId);
+    }
+
+    func forUser(string subject): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (grant in this._grants.values()) {
+            if (grant["subject"] == subject) {
+                out.push(grant as dict<string, any>);
+            }
+        }
+        return out;
     }
 
     func purge(int time): void {

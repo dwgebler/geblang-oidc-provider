@@ -27,6 +27,8 @@ const int DEVICE_INTERVAL = 5;
 const string USER_CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ";
 /* Old records are removed at most this often. */
 const int PURGE_SECONDS = 60;
+const string LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout";
+const int LOGOUT_TOKEN_SECONDS = 120;
 /* Used codes are kept this long after they expire, so that a late second use is still noticed. */
 const int KEEP_SECONDS = 3600;
 /* Only the provider decides these. */
@@ -59,6 +61,7 @@ const dict<string, string> PATHS = {
     "par": "/oauth2/par",
     "deviceAuthorization": "/oauth2/device_authorization",
     "device": "/device",
+    "logout": "/oauth2/logout",
 };
 
 /** What to send back to a client: `body` as JSON, with these headers. */
@@ -115,10 +118,12 @@ export func parseForm(string text): dict<string, any> {
  *   Return null for a user who no longer exists or may not sign in.
  * - `scopes`: what clients may be allowed to ask for. "openid" is always included.
  * - `paths`: where you serve `authorize`, `token`, `jwks`, `userinfo`,
- *   `revoke`, `introspect`, `par`, `deviceAuthorization` and `device`, after
- *   the issuer. Users type the last one, so keep it short.
+ *   `revoke`, `introspect`, `par`, `deviceAuthorization`, `logout` and
+ *   `device`, after the issuer. Users type the last one, so keep it short.
  * - `accessTokenSeconds`, `idTokenSeconds`: how long they last. Default 600.
  * - `refreshTokenSeconds`: how long a refresh token may lie unused. Default 30 days.
+ * - `sessionSeconds`: how long a user can stay signed in to your site. Clients
+ *   are told about a logout for this long. Default 30 days.
  * - `transport`, `clock`: as in geblang-auth, for reading clients' keys and for tests.
  */
 export class Provider {
@@ -132,6 +137,8 @@ export class Provider {
     int accessTokenSeconds;
     int idTokenSeconds;
     int refreshTokenSeconds;
+    int sessionSeconds;
+    transport.Transport _carrier;
     callable clock;
     clientauth.ClientAuthenticator _authenticator;
     /* Shared even by requests that copy everything else. */
@@ -149,6 +156,7 @@ export class Provider {
             "accessTokenSeconds",
             "idTokenSeconds",
             "refreshTokenSeconds",
+            "sessionSeconds",
             "transport",
             "clock",
         ]);
@@ -205,6 +213,8 @@ export class Provider {
             30 * 86400,
             1
         );
+        this.sessionSeconds = support.intOption("Provider", opts, "sessionSeconds", 30 * 86400, 1);
+        this._carrier = transport.transportOption("Provider", opts);
         this.clock = opts.contains("clock") ? support.clockOption("Provider", opts) : this.keys.clock;
         this._state = store.Store();
         let self = this;
@@ -213,7 +223,7 @@ export class Provider {
             this.grants,
             [this.issuer, this.address("token"), this.address("par")],
             this.clock,
-            transport.transportOption("Provider", opts)
+            this._carrier
         );
     }
 
@@ -276,6 +286,9 @@ export class Provider {
             "introspection_endpoint": this.address("introspect"),
             "pushed_authorization_request_endpoint": this.address("par"),
             "device_authorization_endpoint": this.address("deviceAuthorization"),
+            "end_session_endpoint": this.address("logout"),
+            "backchannel_logout_supported": true,
+            "backchannel_logout_session_supported": true,
             "scopes_supported": this.scopes.copy(),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
@@ -352,7 +365,22 @@ export class Provider {
             throw errors.OAuthError("invalid_request", "redirect_uri is not registered for this client");
         }
         try {
-            return requests.AuthorizationRequest(client, target, params, this.scopes, createdAt);
+            let request = requests.AuthorizationRequest(
+                client,
+                target,
+                params,
+                this.scopes,
+                createdAt
+            );
+            ?string hint = errors.single(params, "id_token_hint");
+            if (hint != null) {
+                let about = this._ownIdToken(hint);
+                if (about == null || about["aud"] != client.id) {
+                    throw errors.OAuthError("invalid_request", "id_token_hint is not valid");
+                }
+                request.expected = about["sub"] as string;
+            }
+            return request;
         } catch (errors.OAuthError e) {
             let state = params["state"] ?? null;
             throw errors.OAuthError(e.code, e.message, e.status, this._failure(target, state instanceof string ? state as string : null, e.code, e.message));
@@ -379,6 +407,10 @@ export class Provider {
      */
     func next(requests.AuthorizationRequest request, ?requests.SignIn user, bool consented): requests.Step {
         bool silent = request.has("none");
+        if (user != null && !request.accepts(user) && user.at >= request.createdAt) {
+            /* They did sign in, but as someone else. */
+            return this._refusal(request, "login_required");
+        }
         if (request.needsLogin(user, this.now())) {
             return silent ? this._refusal(request, "login_required") : requests.Step("login");
         }
@@ -410,7 +442,16 @@ export class Provider {
         if (request.needsLogin(user, now)) {
             throw ValueError("approve: the user must sign in again first; see Provider.next");
         }
-        string grantId = this._startGrant(request.client.id, user.subject);
+        string grantId = this._startGrant(
+            request.client.id,
+            user.subject,
+            user.sessionId(),
+            request.scopes.contains("offline_access")
+        );
+        if (!request.client.backchannelLogoutUri.isEmpty()) {
+            /* Keeps the grant for as long as the client may need to hear of a logout. */
+            this._save("session", support.randomToken(), grantId, now + this.sessionSeconds, {});
+        }
         string code = support.randomToken();
         this._save("code", code, grantId, now + CODE_SECONDS, {
             "clientId": request.client.id,
@@ -422,6 +463,7 @@ export class Provider {
             "subject": user.subject,
             "authTime": user.at,
             "methods": user.methods,
+            "sid": user.sessionId(),
         });
         return support.addQuery(request.redirectUri, {
             "code": code,
@@ -430,12 +472,14 @@ export class Provider {
         });
     }
 
-    func _startGrant(string clientId, string subject): string {
+    func _startGrant(string clientId, string subject, string session, bool offline): string {
         string id = support.randomToken(16);
         this.grants.start({
             "id": id,
             "clientId": clientId,
             "subject": subject,
+            "session": session,
+            "offline": offline,
             "createdAt": this.now(),
         });
         return id;
@@ -620,11 +664,13 @@ export class Provider {
             return false;
         }
         let data = json.parse(found["data"] as string) as dict<string, any>;
-        string grantId = user == null ? "" : this._startGrant(data["clientId"] as string, user.subject);
+        string grantId = user == null ? "" : this._startGrant(data["clientId"] as string, user.subject, "", true);
         this._save("device_answer", data["device"] as string, grantId, found["expiresAt"] as int, user == null ? {} : {
             "subject": user.subject,
             "authTime": user.at,
             "methods": user.methods,
+            /* Signing out in this browser must not sign the device out. */
+            "sid": "",
         });
         return true;
     }
@@ -747,6 +793,7 @@ export class Provider {
                 "resource": data["resource"],
                 "authTime": data["authTime"],
                 "methods": data["methods"],
+                "sid": data["sid"],
                 /* A nonce belongs to the first ID token only. */
                 "nonce": null,
             });
@@ -802,6 +849,9 @@ export class Provider {
         claims["at_hash"] = halfHash(alg, accessToken);
         if (data["nonce"] != null) {
             claims["nonce"] = data["nonce"];
+        }
+        if (data["sid"] != "") {
+            claims["sid"] = data["sid"];
         }
         if (!(data["methods"] as list<any>).isEmpty()) {
             claims["amr"] = data["methods"];
@@ -925,6 +975,140 @@ export class Provider {
         return null;
     }
 
+    /* The claims of an ID token this provider signed, even if it has expired, or null. */
+    func _ownIdToken(string token): ?dict<string, any> {
+        try {
+            let head = jwt.header(token);
+            if (head["typ"] != "JWT") {
+                return null;
+            }
+            for (key in jwt.candidates(this.keys.jwks(), head)) {
+                return jwt.verifyWith(token, key, head["alg"] as string, {
+                    "issuer": this.issuer,
+                    "now": 0,
+                });
+            }
+        } catch (authErrors.AuthError e) {
+            /* Not one of ours, or signed with a key that is gone. */
+        }
+        return null;
+    }
+
+    /* ----- logout ----- */
+
+    /**
+     * Checks a client's request that the user sign out here. `params` is the
+     * query or posted form, and `user` who is signed in, or null. When
+     * `confirm` is true, ask the user. Then end their session, call
+     * `signOut`, and send them to `redirect`. Throws `errors.OAuthError`:
+     * show an error page.
+     */
+    func logout(dict<string, any> params, ?requests.SignIn user): requests.LogoutRequest {
+        ?string hint = errors.single(params, "id_token_hint");
+        /* An old one may be signed with a key that is gone. The user is asked then. */
+        let about = hint == null ? null : this._ownIdToken(hint);
+        ?string id = errors.single(params, "client_id");
+        if (about != null) {
+            if (id != null && id != about["aud"]) {
+                throw errors.OAuthError("invalid_request", "client_id and id_token_hint do not match");
+            }
+            id = about["aud"] as string;
+        }
+        let client = id == null ? null : this.client(id);
+        ?string target = errors.single(params, "post_logout_redirect_uri");
+        string redirect = "";
+        if (target != null && client != null) {
+            if (!client.allowsPostLogoutRedirect(target)) {
+                throw errors.OAuthError("invalid_request", "post_logout_redirect_uri is not registered for this client");
+            }
+            ?string state = errors.single(params, "state");
+            redirect = state == null ? target : support.addQuery(target, {"state": state});
+        }
+        bool theirs = user != null && about != null && about["sub"] == user.subject && (about["sid"] ?? "") == user.sessionId();
+        return requests.LogoutRequest(client, redirect, user != null && !theirs);
+    }
+
+    /**
+     * Call this whenever a user signs out of your site, with the `SignIn` of
+     * that session. Ends what the session approved, except where the client was
+     * granted "offline_access", and devices. Returns a notice for each client
+     * to be told: pass each to `deliver`.
+     */
+    func signOut(requests.SignIn user): list<dict<string, any>> {
+        string session = user.sessionId();
+        if (session.isEmpty()) {
+            throw ValueError("signOut: the SignIn needs a session");
+        }
+        list<dict<string, any>> notices = [];
+        for (grant in this.grants.forUser(user.subject)) {
+            if (grant["session"] == session) {
+                if (!(grant["offline"] as bool)) {
+                    this.grants.end(grant["id"] as string);
+                }
+                addNotice(notices, {
+                    "clientId": grant["clientId"],
+                    "subject": user.subject,
+                    "sid": session,
+                });
+            }
+        }
+        return this._deliverable(notices);
+    }
+
+    /**
+     * Ends every approval a user has given, or those for one client, such as
+     * after a password reset or when they disconnect an app. Returns notices, as `signOut` does.
+     */
+    func disconnect(string subject, string clientId = ""): list<dict<string, any>> {
+        list<dict<string, any>> notices = [];
+        for (grant in this.grants.forUser(subject)) {
+            if (clientId.isEmpty() || grant["clientId"] == clientId) {
+                this.grants.end(grant["id"] as string);
+                addNotice(notices, {"clientId": grant["clientId"], "subject": subject, "sid": ""});
+            }
+        }
+        return this._deliverable(notices);
+    }
+
+    func _deliverable(list<dict<string, any>> notices): list<dict<string, any>> {
+        return notices.filter(func(dict<string, any> notice): bool {
+            let client = this.client(notice["clientId"] as string);
+            return client != null && !client.backchannelLogoutUri.isEmpty();
+        });
+    }
+
+    /**
+     * Tells a client that a user signed out. True when it confirmed. It waits
+     * for the client's server, so call it in the background; a notice can be
+     * stored as JSON and tried again later.
+     */
+    func deliver(dict<string, any> notice): bool {
+        let client = this.client(notice["clientId"] as string);
+        if (client == null || client.backchannelLogoutUri.isEmpty()) {
+            return false;
+        }
+        int now = this.now();
+        dict<string, any> claims = {
+            "iss": this.issuer,
+            "sub": notice["subject"],
+            "aud": client.id,
+            "iat": now,
+            "exp": now + LOGOUT_TOKEN_SECONDS,
+            "jti": support.randomToken(16),
+            "events": {LOGOUT_EVENT: {}},
+        };
+        if (notice["sid"] != "") {
+            claims["sid"] = notice["sid"];
+        }
+        string alg = client.idTokenAlg.isEmpty() ? this.keys.algorithms[0] : client.idTokenAlg;
+        string token = this.keys.sign(claims, "logout+jwt", alg);
+        try {
+            return this._carrier.send("POST", client.backchannelLogoutUri, {"Content-Type": "application/x-www-form-urlencoded"}, support.formEncode({"logout_token": token})).isOk();
+        } catch (authErrors.AuthError e) {
+            return false;
+        }
+    }
+
     /* What a usable access token stands for, with its `expiresAt`, or null. */
     func _active(string token): ?dict<string, any> {
         let found = this._accessRecord(token);
@@ -941,6 +1125,12 @@ export class Provider {
         }
         data["expiresAt"] = found["expiresAt"];
         return data;
+    }
+}
+
+func addNotice(list<dict<string, any>> notices, dict<string, any> notice): void {
+    if (!notices.contains(notice)) {
+        notices.push(notice);
     }
 }
 

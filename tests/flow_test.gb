@@ -2,6 +2,7 @@ import async;
 import bytes;
 import crypt;
 import gebauth.bearer as bearer;
+import gebauth.errors as authErrors;
 import gebauth.oauth2 as oauth2;
 import gebauth.oidc as oidc;
 import gebauth.transport as transport;
@@ -46,6 +47,13 @@ class Wire implements transport.Transport {
 
     func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
         this.fetched.incr(address);
+        if (address == "https://down.example/logout") {
+            throw authErrors.AuthError("network_error", "unreachable");
+        }
+        if (address.endsWith("/logout") && address.startsWith("https://app")) {
+            this.fetched.set("notice", provider.parseForm(body)["logout_token"]);
+            return transport.HttpReply(address.contains("app2") ? 400 : 200, "");
+        }
         if (this.pages.contains(address)) {
             return transport.HttpReply(200, this.pages[address]);
         }
@@ -103,7 +111,7 @@ class FlowTest extends test.Test {
         let clock = func(): int { return this.now; };
         this.site = provider.Provider({
             "issuer": ISSUER,
-            "scopes": ["openid", "email", "admin"],
+            "scopes": ["openid", "email", "admin", "offline_access"],
             "clients": clients.ClientList([
                 clients.Client(present(opts)),
                 clients.Client({"id": "other", "authMethod": "none", "redirectUris": [CALLBACK]}),
@@ -156,7 +164,7 @@ class FlowTest extends test.Test {
     }
 
     func ada(int ago = 0): requests.SignIn {
-        return requests.SignIn("ada", this.now - ago, ["pwd"]);
+        return requests.SignIn("ada", this.now - ago, ["pwd"], "browser-1");
     }
 
     func query(string address): dict<string, any> {
@@ -1104,6 +1112,195 @@ class FlowTest extends test.Test {
             answered += async.await(task) == true ? 1 : 0;
         }
         this.assertEquals(1, answered);
+    }
+
+    /* ----- logout ----- */
+
+    func leaving(dict<string, any> extra = {}): void {
+        this.build({
+            "grants": ["authorization_code", "refresh_token"],
+            "backchannelLogoutUri": "https://app.example/logout",
+            "postLogoutRedirectUris": ["https://app.example/bye?x=1"],
+            ...extra,
+        });
+    }
+
+    @test
+    func signingOutReachesTheClient(): void {
+        this.leaving({"idTokenAlg": "ES384"});
+        let client = this.client();
+        let login = this.signIn(client);
+        this.signIn(client);
+        let renewed = client.oauth.refresh(this.signIn(client).tokens.refreshToken as string);
+        this.assertEquals(
+            login.claims["sid"],
+            client.verifyIdToken(renewed.idToken as string)["sid"]
+        );
+        let notices = this.site.signOut(this.ada());
+        this.assertEquals(1, notices.length());
+        this.assertFalse("${notices}".contains("browser-1"));
+        this.assertTrue(
+            this.site.deliver(json.parse(json.stringify(notices[0])) as dict<string, any>)
+        );
+        string token = this.wire.fetched.get("notice") as string;
+        let notice = client.verifyLogoutToken(token);
+        this.assertEquals("ada", notice.subject);
+        this.assertEquals(login.claims["sid"], notice.sessionId);
+        this.assertEquals("logout+jwt", crypt.jwtDecode(token)["header"]["typ"]);
+        this.assertThrowsOf(func(): void {
+            client.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+        this.assertEquals([], this.site.signOut(this.ada()));
+        this.assertThrowsOf(func(): void {
+            this.site.signOut(requests.SignIn("ada", this.now));
+        }, "ValueError", "session");
+    }
+
+    /* Someone else's sign-in clears old records, but not the note that this client must be told. */
+    @test
+    func clientsHearOfALateLogout(): void {
+        this.leaving({"grants": ["authorization_code"]});
+        this.signIn(this.client());
+        let eve = requests.SignIn("eve", this.now, [], "browser-2");
+        for (days in [29, 2]) {
+            this.now += 86400 * days;
+            this.site.approve(this.site.authorize(this.params()), eve);
+            this.assertEquals(days == 29 ? 1 : 0, this.grants.forUser("ada").length());
+        }
+    }
+
+    @test
+    func onlyThatSessionEnds(): void {
+        this.leaving({
+            "scopes": ["openid", "email", "offline_access"],
+            "grants": ["authorization_code", "refresh_token", clients.DEVICE_GRANT],
+        });
+        let refreshAfter = func(string token): string { return this.outcome(this.refresh(token)); };
+        string here = this.exchange(this.code()).body["refresh_token"] as string;
+        string kept = this.exchange(this.code({"scope": "openid offline_access"})).body["refresh_token"] as string;
+        let elsewhere = requests.SignIn("ada", this.now, [], "browser-2");
+        string other = this.exchange(this.query(this.site.approve(this.site.authorize(this.params()), elsewhere))["code"] as string).body["refresh_token"] as string;
+        let eve = requests.SignIn("eve", this.now, [], "browser-1");
+        this.users = {"ada": {}, "eve": {}};
+        string hers = this.exchange(this.query(this.site.approve(this.site.authorize(this.params()), eve))["code"] as string).body["refresh_token"] as string;
+        let device = this.client().oauth.beginDevice(["openid"]);
+        this.site.approveDevice(device.userCode, this.ada());
+        string tv = (this.client().oauth.pollDevice(device) as oauth2.TokenSet).refreshToken as string;
+        this.assertEquals(1, this.site.signOut(this.ada()).length());
+        this.assertEquals("400 invalid_grant", refreshAfter(here));
+        for (token in [kept, other, hers, tv]) {
+            this.assertEquals("200 ok", refreshAfter(token));
+        }
+    }
+
+    @test
+    func allOfAUsersApprovalsCanEnd(): void {
+        this.leaving({"scopes": ["openid", "offline_access"]});
+        string token = this.exchange(this.code({"scope": "openid offline_access"})).body["refresh_token"] as string;
+        this.assertEquals([], this.site.disconnect("ada", "other"));
+        this.assertEquals([], this.site.disconnect("eve"));
+        this.assertEquals(
+            [{"clientId": "app", "subject": "ada", "sid": ""}],
+            this.site.disconnect("ada", "app")
+        );
+        this.assertEquals("400 invalid_grant", this.outcome(this.refresh(token)));
+        let client = this.client();
+        this.signIn(client);
+        this.site.deliver(this.site.disconnect("ada")[0]);
+        this.assertEquals(
+            null,
+            client.verifyLogoutToken(this.wire.fetched.get("notice") as string).sessionId
+        );
+    }
+
+    @test
+    func failedNoticesAreReported(): void {
+        for (address in ["https://app2.example/logout", "https://down.example/logout"]) {
+            this.leaving({"backchannelLogoutUri": address});
+            this.code();
+            this.assertFalse(this.site.deliver(this.site.signOut(this.ada())[0]));
+        }
+        this.assertFalse(this.site.deliver({"clientId": "gone", "subject": "ada", "sid": ""}));
+        this.leaving({"backchannelLogoutUri": null});
+        this.code();
+        this.assertEquals([], this.site.signOut(this.ada()));
+    }
+
+    func leave(dict<string, any> params, ?requests.SignIn user): string {
+        try {
+            let request = this.site.logout(params, user);
+            return "${request.client == null ? "?" : request.client.id} ${request.confirm ? "ask" : "go"} ${request.redirect}";
+        } catch (errors.OAuthError e) {
+            return "${e.code}${e.redirect}";
+        }
+    }
+
+    @test
+    func clientsSendUsersToSignOut(): void {
+        this.leaving();
+        let client = this.client();
+        let login = this.signIn(client);
+        string bye = "https://app.example/bye?x=1";
+        let sent = this.query(
+            client.logoutUrl({"idToken": login.tokens.idToken, "returnTo": bye, "state": "s"})
+        );
+        this.assertEquals("app go ${bye}&state=s", this.leave(sent, this.ada()));
+        this.now += 3600;
+        this.assertEquals("app go ${bye}&state=s", this.leave(sent, this.ada()));
+        this.assertEquals("app go ${bye}&state=s", this.leave(sent, null));
+        this.assertEquals(
+            "app ask ${bye}&state=s",
+            this.leave(sent, requests.SignIn("ada", 1, [], "browser-2"))
+        );
+        this.assertEquals(
+            "app ask ${bye}&state=s",
+            this.leave(sent, requests.SignIn("eve", 1, [], "browser-1"))
+        );
+        this.assertEquals(
+            "app ask ${bye}",
+            this.leave({"client_id": "app", "post_logout_redirect_uri": bye}, this.ada())
+        );
+        this.assertEquals("? ask ", this.leave({"post_logout_redirect_uri": bye}, this.ada()));
+        this.assertEquals("? ask ", this.leave({}, this.ada()));
+        this.assertEquals(
+            "app ask ",
+            this.leave({"client_id": "app", "id_token_hint": login.tokens.accessToken}, this.ada())
+        );
+        this.assertEquals(
+            "invalid_request",
+            this.leave({...sent, "post_logout_redirect_uri": bye + "/x"}, this.ada())
+        );
+        this.assertEquals(
+            "invalid_request",
+            this.leave({...sent, "client_id": "other"}, this.ada())
+        );
+        this.now += 86400 * 200;
+        this.site.keys.sign({});
+        this.now += 86400 * 2;
+        this.assertEquals("app ask ${bye}&state=s", this.leave(sent, this.ada()));
+    }
+
+    @test
+    func aClientCanInsistOnAUser(): void {
+        this.build();
+        let login = this.signIn(this.client());
+        let hint = {"id_token_hint": login.tokens.idToken};
+        let eve = requests.SignIn("eve", this.now - 10);
+        this.assertEquals("code", this.step(hint, this.ada(10)));
+        this.assertEquals("login", this.step(hint, eve));
+        this.assertEquals("login_required", this.step({...hint, "prompt": "none"}, eve));
+        this.assertEquals("login_required", this.step(hint, requests.SignIn("eve", this.now)));
+        this.assertThrowsOf(func(): void {
+            this.site.approve(
+                this.site.authorize(this.params(hint)),
+                requests.SignIn("eve", this.now)
+            );
+        }, "ValueError", "sign in again");
+        this.assertEquals(
+            "sent invalid_request",
+            this.refusal({"id_token_hint": login.tokens.accessToken})
+        );
+        this.assertEquals("sent invalid_request", this.refusal({"client_id": "other", ...hint}));
     }
 
     @test

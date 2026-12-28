@@ -9,15 +9,26 @@ export class SignIn {
     string subject;
     int at;
     list<string> methods;
+    string session;
 
-    /** `subject` is the user's permanent id. Every client sees it, so do not use an email address. */
-    func SignIn(string subject, int at, list<string> methods = []) {
+    /**
+     * `subject` is the user's permanent id. Every client sees it, so do not
+     * use an email address. `session` names this session at your site, and
+     * must stay the same until the user signs out. Clients see only a hash.
+     */
+    func SignIn(string subject, int at, list<string> methods = [], string session = "") {
         if (!subject.matchesRegex("^[!-~]{1,255}$")) {
             throw ValueError("SignIn: subject must be 1 to 255 printable ASCII characters without spaces");
         }
         this.subject = subject;
         this.at = at;
         this.methods = methods;
+        this.session = session;
+    }
+
+    /** How clients know the session, or an empty string. */
+    func sessionId(): string {
+        return this.session.isEmpty() ? "" : errors.hashOf("session", this.session);
     }
 }
 
@@ -29,6 +40,22 @@ export class Step {
     func Step(string kind, string address = "") {
         this.kind = kind;
         this.address = address;
+    }
+}
+
+/** A client's request that the user sign out here, already checked. */
+export class LogoutRequest {
+    /** The client that asked, or null when it is not known. */
+    ?clients.Client client;
+    /** Where to send the user afterwards, or an empty string for a page of your own. */
+    string redirect;
+    /** Whether to ask the user first, because the request may not be theirs. */
+    bool confirm;
+
+    func LogoutRequest(?clients.Client client, string redirect, bool confirm) {
+        this.client = client;
+        this.redirect = redirect;
+        this.confirm = confirm;
     }
 }
 
@@ -61,6 +88,8 @@ export class AuthorizationRequest {
     ?int maxAge;
     /** Who the client expects, for filling in the login form. User input. */
     ?string loginHint;
+    /** The only user the client will accept, or an empty string. */
+    string expected = "";
     int createdAt;
     /* As received, for `toDict`. */
     dict<string, any> _params;
@@ -104,13 +133,17 @@ export class AuthorizationRequest {
         this.maxAge = age == null ? null : age.toInt();
     }
 
+    func accepts(SignIn user): bool {
+        return this.expected.isEmpty() || this.expected == user.subject;
+    }
+
     func has(string prompt): bool {
         return this.prompts.contains(prompt);
     }
 
     /** Whether the user must sign in, again if need be, before this request can go on. */
     func needsLogin(?SignIn user, int now): bool {
-        if (user == null) {
+        if (user == null || !this.accepts(user)) {
             return true;
         }
         if (user.at >= this.createdAt) {

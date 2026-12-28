@@ -345,6 +345,7 @@ class FlowTest extends test.Test {
         for (extra in [
             {"response_type": null},
             {"response_mode": "fragment"},
+            {"code_challenge": null, "code_challenge_method": null},
             {"code_challenge": null},
             {"code_challenge": "short"},
             {"code_challenge_method": null},
@@ -1423,5 +1424,35 @@ class FlowTest extends test.Test {
         this.assertTrue(
             this.site.logout({"id_token_hint": token}, requests.SignIn("ada", this.now)).confirm
         );
+    }
+
+    @test
+    func olderClientsMayDoWithoutPkce(): void {
+        this.build({"requirePkce": false});
+        dict<string, any> none = {"code_challenge": null, "code_challenge_method": null};
+        let codeFor = func(dict<string, any> extra): string {
+            let request = this.site.authorize(this.params(extra));
+            return this.query(this.site.approve(request, this.ada()))["code"] as string;
+        };
+        let redeem = func(string code, ?string verifier): any {
+            return this.site.token(this.basic(), present({
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": CALLBACK,
+                "code_verifier": verifier,
+            })).body["error"] ?? "accepted";
+        };
+        this.assertEquals("accepted", redeem(codeFor(none), null));
+        /* A verifier for a code without a challenge means that the challenge was removed on the way. */
+        this.assertEquals("invalid_grant", redeem(codeFor(none), VERIFIER));
+        /* A client that does use PKCE is held to it. */
+        this.assertEquals("accepted", redeem(codeFor({}), VERIFIER));
+        this.assertEquals("invalid_request", redeem(codeFor({}), null));
+        this.assertEquals("invalid_grant", redeem(codeFor({}), VERIFIER + "x"));
+        for (broken in [{"code_challenge": null}, {"code_challenge_method": null}, {"code_challenge_method": "plain"}]) {
+            this.assertThrowsOf(func(): void {
+                this.site.authorize(this.params(broken));
+            }, "OAuthError", "");
+        }
     }
 }

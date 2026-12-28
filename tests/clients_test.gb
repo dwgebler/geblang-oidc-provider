@@ -223,10 +223,28 @@ class ClientsTest extends test.Test {
             "accessTokens": "opaque",
             "idTokenAlg": "ES256",
             "skipConsent": true,
+            "requirePkce": false,
         });
         let stored = json.parse(json.stringify(c.toDict())) as dict<string, any>;
         this.assertEquals(c.toDict(), clients.Client(stored).toDict());
-        this.assertEquals(17, stored.length());
+        this.assertEquals(18, stored.length());
+    }
+
+    @test
+    func onlyClientsWithProofMayDoWithoutPkce(): void {
+        this.assertTrue(this.client({}).requirePkce);
+        this.refuses("requirePkce can be false only", {
+            "authMethod": "none",
+            "secret": null,
+            "requirePkce": false,
+        });
+        this.refuses("requirePkce can be false only", {
+            "authMethod": "private_key_jwt",
+            "secret": null,
+            "jwksUri": "https://app.example/jwks",
+            "registered": false,
+            "requirePkce": false,
+        });
     }
 
     @test

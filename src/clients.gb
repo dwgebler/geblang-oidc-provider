@@ -24,6 +24,7 @@ const list<string> OPTIONS = [
     "accessTokens",
     "idTokenAlg",
     "skipConsent",
+    "requirePkce",
     "registered",
 ];
 const int MIN_SECRET = 32;
@@ -68,6 +69,8 @@ export func hashSecret(string secret): string {
  * - `accessTokens`: "jwt" (default) or "opaque".
  * - `idTokenAlg`: when it needs another algorithm than the provider's first.
  * - `skipConsent`: for your own apps.
+ * - `requirePkce`: false for a client that does not support PKCE. Refused for
+ *   one that cannot prove who it is. Default true.
  * - `registered`: false for a client you did not register yourself.
  */
 export class Client {
@@ -87,6 +90,7 @@ export class Client {
     string accessTokens;
     string idTokenAlg;
     bool skipConsent;
+    bool requirePkce;
     bool registered;
 
     func Client(dict<string, any> opts) {
@@ -143,6 +147,10 @@ export class Client {
             oneOf("idTokenAlg", this.idTokenAlg, jwt.PUBLIC_KEY_ALGS);
         }
         this.skipConsent = support.boolOption("Client", opts, "skipConsent", false);
+        this.requirePkce = support.boolOption("Client", opts, "requirePkce", true);
+        if (!this.requirePkce && (this.isPublic() || !this.registered)) {
+            throw ValueError("Client: requirePkce can be false only for a registered client that can prove who it is");
+        }
         if (this.skipConsent) {
             this._requireOwnApp();
         }
@@ -245,6 +253,7 @@ export class Client {
             "accessTokens": this.accessTokens,
             "idTokenAlg": this.idTokenAlg,
             "skipConsent": this.skipConsent,
+            "requirePkce": this.requirePkce,
             "registered": this.registered,
         };
     }

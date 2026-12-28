@@ -107,7 +107,8 @@ let reply = site.token(authorizationHeader, provider.parseForm(body));
 # Send reply.body as JSON, with reply.status and reply.headers.
 ```
 
-Codes work once, for a minute. Using one twice ends the approval it came from. PKCE is required for every client. Access tokens and
+Codes work once, for a minute. Using one twice ends the approval it came from. PKCE is required unless a
+client is [registered without it](#clients). Access tokens and
 ID tokens last 10 minutes; `accessTokenSeconds` and `idTokenSeconds` change that.
 
 ### Refresh tokens
@@ -233,6 +234,9 @@ an account. `site.disconnect(userId, clientId)` does it for one app. Both return
 - **Apps that cannot keep a secret,** such as browser, mobile and desktop apps, use `"authMethod": "none"`.
 - **Redirect addresses** must match exactly. They can be `https`, `http` on this machine (`localhost`, `127.0.0.1` or `[::1]`,
   where any port is accepted), or an app's own scheme if it contains a dot, such as `com.example.app:/callback`.
+- **`"requirePkce": false`** is for older apps that do not support PKCE, and are refused with "code_challenge is required". It is only accepted
+  for registered clients with a secret or key. PKCE protects users from being signed in with someone else's code, so without it the app
+  must check `state` and `nonce` itself. If the app does send PKCE, it is checked as usual.
 - **`skipConsent`** is for your own apps. It is refused where another program could pass itself off as the app.
 
 ## Clients that describe themselves

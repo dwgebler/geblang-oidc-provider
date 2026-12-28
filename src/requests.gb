@@ -96,6 +96,7 @@ export class AuthorizationRequest {
     string redirectUri;
     ?string state;
     ?string nonce;
+    /** The PKCE challenge, or an empty string when the client may do without. */
     string challenge;
     /** Those the client may ask for. Others it asked for have been left out. */
     list<string> scopes;
@@ -131,8 +132,12 @@ export class AuthorizationRequest {
         if (!client.grants.contains("authorization_code")) {
             throw errors.OAuthError("unauthorized_client", "the client may not use this grant");
         }
-        this.challenge = errors.required(params, "code_challenge");
-        if (errors.required(params, "code_challenge_method") != "S256" || !this.challenge.matchesRegex("^[A-Za-z0-9_-]{43}$")) {
+        this.challenge = errors.single(params, "code_challenge") ?? "";
+        bool without = this.challenge.isEmpty() && errors.single(params, "code_challenge_method") == null;
+        if (without && client.requirePkce) {
+            throw errors.OAuthError("invalid_request", "code_challenge is required");
+        }
+        if (!without && (errors.required(params, "code_challenge_method") != "S256" || !this.challenge.matchesRegex("^[A-Za-z0-9_-]{43}$"))) {
             throw errors.OAuthError("invalid_request", "code_challenge must use the method S256");
         }
         this.scopes = scopesOf(params, client, offered);

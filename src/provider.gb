@@ -584,7 +584,7 @@ export class Provider {
     func _exchangeCode(clients.Client client, dict<string, any> form): Reply {
         string code = errors.required(form, "code");
         string target = errors.required(form, "redirect_uri");
-        string verifier = errors.required(form, "code_verifier");
+        ?string verifier = errors.single(form, "code_verifier");
         let found = this.grants.find("code", errors.hashOf("code", code));
         /* One answer for every reason, so that a stolen code reveals nothing. */
         let refused = errors.OAuthError("invalid_grant", "the code is not valid");
@@ -592,8 +592,11 @@ export class Provider {
             throw refused;
         }
         let data = json.parse(found["data"] as string) as dict<string, any>;
-        string challenge = bytes.toBase64Url(support.sha256(verifier));
-        if (data["clientId"] != client.id || data["redirectUri"] != target || !verifier.matchesRegex("^[A-Za-z0-9._~-]{43,128}$") || !support.same(challenge, data["challenge"] as string)) {
+        string challenge = data["challenge"] as string;
+        if (verifier == null && !challenge.isEmpty()) {
+            throw errors.OAuthError("invalid_request", "code_verifier is required");
+        }
+        if (data["clientId"] != client.id || data["redirectUri"] != target || !provesChallenge(challenge, verifier)) {
             throw refused;
         }
         string grantId = found["grantId"] as string;
@@ -1213,6 +1216,18 @@ func newUserCode(): string {
         out += USER_CODE_LETTERS.substring(at, at + 1);
     }
     return out;
+}
+
+/*
+ * Whether the verifier fits the challenge. One that comes without a challenge
+ * is refused too: someone may have removed the challenge from the request
+ * (RFC 9700 4.8.2).
+ */
+func provesChallenge(string challenge, ?string verifier): bool {
+    if (challenge.isEmpty() || verifier == null) {
+        return challenge.isEmpty() && verifier == null;
+    }
+    return verifier.matchesRegex("^[A-Za-z0-9._~-]{43,128}$") && support.same(bytes.toBase64Url(support.sha256(verifier)), challenge);
 }
 
 func scopesIn(dict<string, any> data): list<string> {

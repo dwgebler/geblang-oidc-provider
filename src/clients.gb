@@ -1,0 +1,302 @@
+module geboidc.clients;
+import crypt;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+
+export const list<string> AUTH_METHODS = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+export const string DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+export const list<string> GRANTS = ["authorization_code", "refresh_token", "client_credentials", DEVICE_GRANT];
+const list<string> OPTIONS = [
+    "id",
+    "name",
+    "authMethod",
+    "secret",
+    "secretHashes",
+    "jwks",
+    "jwksUri",
+    "redirectUris",
+    "postLogoutRedirectUris",
+    "backchannelLogoutUri",
+    "grants",
+    "scopes",
+    "resources",
+    "accessTokens",
+    "idTokenAlg",
+    "skipConsent",
+    "registered",
+];
+const int MIN_SECRET = 32;
+/* Ids can be web addresses, for clients that describe themselves. */
+const int MAX_ID = 2048;
+/* Patterns, not url.parse, which drops a user name before the host without saying so. */
+const string REST = "([/?][!$-;=?-\\[\\]^-~]*)?$";
+const string HTTPS = "^https://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?" + REST;
+const string LOOPBACK = "^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]{1,5})?" + REST;
+const string APP_SCHEME = "^[a-z][a-z0-9+-]*(\\.[a-z0-9+-]+)+:[!$-;=?-\\[\\]^-~]+$";
+
+/** A new client secret. Show it once, and store only `hashSecret` of it. */
+export func newSecret(): string {
+    return support.randomToken(32);
+}
+
+/** The form a secret is stored in. A plain hash is enough because short secrets are refused. */
+export func hashSecret(string secret): string {
+    if (secret.length() < MIN_SECRET) {
+        throw ValueError("Client: a secret needs at least ${MIN_SECRET} characters; use newSecret()");
+    }
+    return crypt.sha256(secret);
+}
+
+/**
+ * An application that may ask this provider for tokens. Options:
+ *
+ * - `id`, `name`: the `client_id`, and the name shown to users.
+ * - `authMethod`: how it proves who it is: "client_secret_basic",
+ *   "client_secret_post", "private_key_jwt", or "none" for apps that cannot
+ *   keep a secret, such as browser, mobile and desktop apps.
+ * - `secret`, or `secretHashes` from `hashSecret`. Several hashes allow a
+ *   secret to be changed without an interruption.
+ * - `jwks` or `jwksUri`: public keys, for "private_key_jwt".
+ * - `redirectUris`: where users may be sent back to, matched exactly.
+ * - `postLogoutRedirectUris`, `backchannelLogoutUri`: the same for logout.
+ * - `grants`: default "authorization_code".
+ * - `scopes`: what it may ask for. Default "openid".
+ * - `resources`: the APIs it may ask for tokens for.
+ * - `accessTokens`: "jwt" (default) or "opaque".
+ * - `idTokenAlg`: when it needs another algorithm than the provider's first.
+ * - `skipConsent`: for your own apps.
+ * - `registered`: false for a client you did not register yourself.
+ */
+export class Client {
+    string id;
+    string name;
+    string authMethod;
+    list<string> secretHashes;
+    ?dict<string, any> jwks;
+    string jwksUri;
+    list<string> redirectUris;
+    list<string> postLogoutRedirectUris;
+    string backchannelLogoutUri;
+    list<string> grants;
+    list<string> scopes;
+    list<string> resources;
+    string accessTokens;
+    string idTokenAlg;
+    bool skipConsent;
+    bool registered;
+
+    func Client(dict<string, any> opts) {
+        support.checkOptions("Client", opts, OPTIONS);
+        this.id = support.requiredOption("Client", opts, "id");
+        if (this.id.length() > MAX_ID || !this.id.matchesRegex("^[!-~]+$")) {
+            throw ValueError("Client: id must be printable ASCII without spaces, up to ${MAX_ID} characters");
+        }
+        this.name = support.stringOption("Client", opts, "name", this.id);
+        this.authMethod = support.requiredOption("Client", opts, "authMethod");
+        oneOf("authMethod", this.authMethod, AUTH_METHODS);
+        this.registered = support.boolOption("Client", opts, "registered", true);
+        this._readCredentials(opts);
+        this.redirectUris = support.stringsOption("Client", opts, "redirectUris", []);
+        this.postLogoutRedirectUris = support.stringsOption(
+            "Client",
+            opts,
+            "postLogoutRedirectUris",
+            []
+        );
+        for (address in [...this.redirectUris, ...this.postLogoutRedirectUris]) {
+            if (!isRedirectAddress(address)) {
+                throw ValueError("Client: ${address} cannot be a redirect address");
+            }
+        }
+        this.backchannelLogoutUri = support.stringOption("Client", opts, "backchannelLogoutUri");
+        requireServerAddress("backchannelLogoutUri", this.backchannelLogoutUri);
+        this.grants = support.stringsOption("Client", opts, "grants", ["authorization_code"]);
+        for (grant in this.grants) {
+            oneOf("grants", grant, GRANTS);
+        }
+        if (this.grants.contains("authorization_code") && this.redirectUris.isEmpty()) {
+            throw ValueError("Client: authorization_code needs redirectUris");
+        }
+        if (this.grants.contains("client_credentials") && this.isPublic()) {
+            throw ValueError("Client: client_credentials needs a client that can prove who it is");
+        }
+        this.scopes = support.stringsOption("Client", opts, "scopes", ["openid"]);
+        for (scope in this.scopes) {
+            requireScope("Client", scope);
+        }
+        this.resources = support.stringsOption("Client", opts, "resources", []);
+        for (resource in this.resources) {
+            support.resourceOption("Client", {"resource": resource});
+        }
+        this.accessTokens = support.stringOption("Client", opts, "accessTokens", "jwt");
+        oneOf("accessTokens", this.accessTokens, ["jwt", "opaque"]);
+        this.idTokenAlg = support.stringOption("Client", opts, "idTokenAlg");
+        if (!this.idTokenAlg.isEmpty()) {
+            oneOf("idTokenAlg", this.idTokenAlg, jwt.PUBLIC_KEY_ALGS);
+        }
+        this.skipConsent = support.boolOption("Client", opts, "skipConsent", false);
+        if (this.skipConsent) {
+            this._requireOwnApp();
+        }
+    }
+
+    func _readCredentials(dict<string, any> opts): void {
+        this.secretHashes = support.stringsOption("Client", opts, "secretHashes", []);
+        for (hash in this.secretHashes) {
+            if (!hash.matchesRegex("^[0-9a-f]{64}$")) {
+                throw ValueError("Client: secretHashes must come from hashSecret");
+            }
+        }
+        if ((opts["secret"] ?? null) != null) {
+            this.secretHashes.push(hashSecret(support.requiredOption("Client", opts, "secret")));
+        }
+        let keys = support.dictOption("Client", opts, "jwks");
+        this.jwks = keys.isEmpty() ? null : publicKeys(keys);
+        this.jwksUri = support.stringOption("Client", opts, "jwksUri");
+        requireServerAddress("jwksUri", this.jwksUri);
+        bool usesSecret = this.authMethod.startsWith("client_secret_");
+        bool usesKeys = this.authMethod == "private_key_jwt";
+        if (this.secretHashes.isEmpty() == usesSecret) {
+            throw ValueError(usesSecret ? "Client: ${this.authMethod} needs a secret" : "Client: ${this.authMethod} does not use a secret");
+        }
+        int sources = (this.jwks == null ? 0 : 1) + (this.jwksUri.isEmpty() ? 0 : 1);
+        if (sources != (usesKeys ? 1 : 0)) {
+            throw ValueError(usesKeys ? "Client: private_key_jwt needs either jwks or jwksUri" : "Client: ${this.authMethod} does not use keys");
+        }
+        if (usesSecret && !this.registered) {
+            throw ValueError("Client: a client that is not registered cannot have a secret");
+        }
+    }
+
+    /* Without consent, nothing may be able to pass itself off as this client. */
+    func _requireOwnApp(): void {
+        if (!this.registered) {
+            throw ValueError("Client: skipConsent needs a registered client");
+        }
+        if (this.isPublic() && this.redirectUris.any(func(string address): bool { return !address.startsWith("https://"); })) {
+            throw ValueError("Client: skipConsent needs https redirect addresses, or a client that can prove who it is");
+        }
+    }
+
+    /** Whether the client has no way to prove who it is. */
+    func isPublic(): bool {
+        return this.authMethod == "none";
+    }
+
+    func checkSecret(string secret): bool {
+        string given = crypt.sha256(secret);
+        bool found = false;
+        for (hash in this.secretHashes) {
+            found = support.same(hash, given) || found;
+        }
+        return found;
+    }
+
+    /**
+     * Whether users may be sent to `address`. It must equal a registered
+     * address, except that a desktop app listening on this machine may use
+     * any port.
+     */
+    func allowsRedirect(string address): bool {
+        if (this.redirectUris.contains(address)) {
+            return true;
+        }
+        ?string wanted = withoutPort(address);
+        return wanted != null && this.redirectUris.any(func(string known): bool { return withoutPort(known) == wanted; });
+    }
+
+    func allowsPostLogoutRedirect(string address): bool {
+        return this.postLogoutRedirectUris.contains(address);
+    }
+
+    /** Everything needed to build the client again, for storing. Holds hashes, never a secret. */
+    func toDict(): dict<string, any> {
+        return {
+            "id": this.id,
+            "name": this.name,
+            "authMethod": this.authMethod,
+            "secretHashes": this.secretHashes.copy(),
+            "jwks": this.jwks,
+            "jwksUri": this.jwksUri,
+            "redirectUris": this.redirectUris.copy(),
+            "postLogoutRedirectUris": this.postLogoutRedirectUris.copy(),
+            "backchannelLogoutUri": this.backchannelLogoutUri,
+            "grants": this.grants.copy(),
+            "scopes": this.scopes.copy(),
+            "resources": this.resources.copy(),
+            "accessTokens": this.accessTokens,
+            "idTokenAlg": this.idTokenAlg,
+            "skipConsent": this.skipConsent,
+            "registered": this.registered,
+        };
+    }
+}
+
+/**
+ * Finds clients. `id` comes from the request, so treat it as user input.
+ * A store may return a client nobody registered, with `registered` false.
+ */
+export interface ClientStore {
+    func find(string id): ?Client;
+}
+
+/** Clients listed in code. */
+export class ClientList implements ClientStore {
+    dict<string, Client> _clients;
+
+    func ClientList(list<Client> clients) {
+        this._clients = {};
+        for (client in clients) {
+            if (this._clients.contains(client.id)) {
+                throw ValueError("ClientList: ${client.id} is listed twice");
+            }
+            this._clients[client.id] = client;
+        }
+    }
+
+    func find(string id): ?Client {
+        return this._clients[id] ?? null;
+    }
+}
+
+export func requireScope(string label, string scope): void {
+    if (!scope.matchesRegex("^[!#-\\[\\]-~]+$")) {
+        throw ValueError("${label}: \"${scope}\" is not a valid scope");
+    }
+}
+
+/** An https address, one on this machine, or an app's own scheme such as com.example.app:/callback. */
+func isRedirectAddress(string address): bool {
+    return address.matchesRegex(HTTPS) || address.matchesRegex(LOOPBACK) || address.matchesRegex(APP_SCHEME);
+}
+
+func requireServerAddress(string name, string address): void {
+    if (!address.isEmpty() && !address.matchesRegex(HTTPS) && !address.matchesRegex(LOOPBACK)) {
+        throw ValueError("Client: ${name} must be an https URL");
+    }
+}
+
+/* A loopback address with its port removed, or null for any other address. */
+func withoutPort(string address): ?string {
+    return address.matchesRegex(LOOPBACK) ? address.replaceRegex("^(http://[^/?]*?)(:[0-9]+)?([/?].*)?$", "$1$3") : null;
+}
+
+func oneOf(string name, string value, list<string> allowed): void {
+    if (!allowed.contains(value)) {
+        throw ValueError("Client: ${name} cannot be \"${value}\" (allowed: ${allowed.join(", ")})");
+    }
+}
+
+/* Refuses private and shared keys, which would otherwise end up in a database. */
+func publicKeys(dict<string, any> document): dict<string, any> {
+    let keys = document["keys"] ?? null;
+    if (!(keys instanceof list) || (keys as list<any>).isEmpty()) {
+        throw ValueError("Client: jwks must have a list of keys");
+    }
+    for (key in keys as list<any>) {
+        if (!(key instanceof dict) || !["RSA", "EC", "OKP"].contains(key["kty"] ?? null) || (key as dict<string, any>).contains("d")) {
+            throw ValueError("Client: jwks must contain public keys only");
+        }
+    }
+    return document;
+}

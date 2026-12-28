@@ -1,0 +1,155 @@
+import gebauth.jwks as jwks;
+import gebauth.oidc as oidc;
+import geboidc.clients as clients;
+import geboidc.keys as keys;
+import geboidc.provider as provider;
+import http;
+import json;
+import store;
+import test;
+
+const string SECRET = "an-encryption-secret-for-tests-0123456789";
+
+/* Compares ids as a database might, ignoring case. */
+class Loose implements clients.ClientStore {
+    func find(string id): ?clients.Client {
+        return id.lower() == "app" ? app({}) : null;
+    }
+}
+
+func app(dict<string, any> extra): clients.Client {
+    dict<string, any> opts = {
+        "id": "app",
+        "authMethod": "none",
+        "redirectUris": ["https://app.example/cb"],
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return clients.Client(opts);
+}
+
+func ring(keys.KeyStore records): keys.KeyRing {
+    return keys.KeyRing({"store": records, "encryptionSecrets": [SECRET], "algorithms": ["ES256"]});
+}
+
+func build(dict<string, any> extra = {}): provider.Provider {
+    dict<string, any> opts = {
+        "issuer": "https://id.example",
+        "clients": clients.ClientList([app({})]),
+        "keys": ring(keys.MemoryKeyStore()),
+    };
+    for (name, value in extra) {
+        opts[name] = value;
+    }
+    return provider.Provider(opts);
+}
+
+class ProviderTest extends test.Test {
+    @test
+    func metadataDescribesTheProvider(): void {
+        let p = build({"scopes": ["email"], "paths": {"token": "/token"}});
+        let found = p.metadata();
+        this.assertEquals("https://id.example", found["issuer"]);
+        this.assertEquals("https://id.example/oauth2/authorize", found["authorization_endpoint"]);
+        this.assertEquals("https://id.example/token", found["token_endpoint"]);
+        this.assertEquals(["openid", "email"], found["scopes_supported"]);
+        this.assertEquals(["S256"], found["code_challenge_methods_supported"]);
+        this.assertEquals(["ES256"], found["id_token_signing_alg_values_supported"]);
+        this.assertEquals(true, found["authorization_response_iss_parameter_supported"]);
+    }
+
+    @test
+    func metadataIsServedWhereClientsLook(): void {
+        this.assertEquals(
+            ["/.well-known/openid-configuration", "/.well-known/oauth-authorization-server"],
+            build().metadataPaths()
+        );
+        this.assertEquals(
+            [
+                "/a/b/.well-known/openid-configuration",
+                "/.well-known/oauth-authorization-server/a/b",
+                "/.well-known/openid-configuration/a/b",
+            ],
+            build({"issuer": "https://id.example:8443/a/b"}).metadataPaths()
+        );
+    }
+
+    @test
+    func issuersMustBePlainAddresses(): void {
+        for (issuer in [
+            "http://id.example",
+            "https://id.example/",
+            "https://ID.example",
+            "https://id.example?x=1",
+            "https://id.example/a#b",
+            "https://user@id.example",
+            "https://id.example/a/../b",
+            "https://id.example//a",
+            "id.example",
+            "",
+        ]) {
+            this.assertThrowsOf(func(): void {
+                build({"issuer": issuer});
+            }, "ValueError", "issuer");
+        }
+        this.assertEquals("http://[::1]:8080/x", build({"issuer": "http://[::1]:8080/x"}).issuer);
+    }
+
+    @test
+    func optionsAreChecked(): void {
+        for (message, extra in {
+            "clients must be": {"clients": null},
+            "keys must be": {"keys": null},
+            "not a valid scope": {"scopes": ["a b"]},
+            "must be a path": {"paths": {"token": "https://evil.example"}},
+            "unknown option": {"paths": {"tokens": "/token"}},
+        }) {
+            this.assertThrowsOf(func(): void {
+                build(extra);
+            }, "ValueError", message);
+        }
+    }
+
+    @test
+    func clientIdsMatchExactly(): void {
+        let p = build({"clients": Loose()});
+        this.assertEquals("app", p.client("app").id);
+        this.assertTrue(p.client("APP") == null);
+        this.assertTrue(p.client("other") == null);
+        let rs = build({"clients": clients.ClientList([app({"idTokenAlg": "RS256"})])});
+        this.assertThrowsOf(func(): void {
+            rs.client("app");
+        }, "RuntimeError", "needs RS256");
+    }
+
+    /* geblang-auth as the client, against a real server that gives each request its own copy of the provider. */
+    @test
+    func aClientDiscoversAndVerifies(): void {
+        for (path in ["", "/tenant"]) {
+            let signing = ring(keys.MemoryKeyStore());
+            let known = store.Store();
+            let server = http.listen("127.0.0.1:0", func(dict<string, any> request): any {
+                let p = build({"issuer": known.get("issuer"), "keys": signing});
+                if (p.metadataPaths().contains(request["path"] as string)) {
+                    return http.jsonResponse(p.metadata());
+                }
+                return request["path"] == path + "/oauth2/jwks" ? http.jsonResponse(p.keys.jwks()) : http.response("", 404);
+            });
+            defer http.close(server);
+            string issuer = "http://" + http.serverAddr(server) + path;
+            known.set("issuer", issuer);
+            for (address in build({"issuer": issuer}).metadataPaths()) {
+                let reply = http.get("http://" + http.serverAddr(server) + address);
+                this.assertEquals(issuer, json.parse(reply.text())["issuer"]);
+            }
+            let client = oidc.discover(issuer, {
+                "clientId": "app",
+                "redirectUri": "https://app.example/cb",
+            });
+            this.assertTrue(client.begin().url.startsWith(issuer + "/oauth2/authorize?"));
+            let set = jwks.KeySet(issuer + "/oauth2/jwks");
+            this.assertEquals("ada", set.verify(signing.sign({"sub": "ada"}), {})["sub"]);
+        }
+    }
+}

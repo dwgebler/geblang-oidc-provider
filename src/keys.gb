@@ -1,0 +1,330 @@
+module geboidc.keys;
+import async.sync as sync;
+import bytes;
+import crypt;
+import freeze;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+import store;
+
+const dict<string, string> CURVES = {"ES256": "P-256", "ES384": "P-384", "ES512": "P-521"};
+const int MIN_SECRET = 32;
+/* A key needed at once is dated back this far, so that servers with slower clocks can use it too. */
+const int CLOCK_SKEW = 60;
+
+/**
+ * Where signing keys are kept. The provider encrypts them first, so a store
+ * never sees a usable private key. A record is a flat dict of strings, with
+ * an int `activeAt`: `slot`, `kid`, `alg`, `activeAt` and `privateKey`.
+ */
+export interface KeyStore {
+    func keys(): list<dict<string, any>>;
+
+    /** Saves a record. False when its `slot` is taken: that is how servers agree on one new key. */
+    func add(dict<string, any> record): bool;
+
+    func remove(string kid): void;
+}
+
+/** Keeps keys until the program ends, for development and tests. Every token stops working after a restart. */
+export class MemoryKeyStore implements KeyStore {
+    store.Store _records;
+
+    func MemoryKeyStore() {
+        this._records = store.Store();
+    }
+
+    func keys(): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (record in this._records.values()) {
+            out.push(record as dict<string, any>);
+        }
+        return out;
+    }
+
+    func add(dict<string, any> record): bool {
+        return this._records.compareAndSet(
+            record["slot"] as string,
+            null,
+            freeze.deep(record.copy())
+        );
+    }
+
+    func remove(string kid): void {
+        for (record in this.keys()) {
+            if (record["kid"] == kid) {
+                this._records.delete(record["slot"] as string);
+            }
+        }
+    }
+}
+
+/**
+ * The provider's signing keys. New ones are made as needed: each is
+ * published for `publishSeconds` before it signs anything, signs for
+ * `rotateSeconds`, and stays published for `retainSeconds` afterwards.
+ * Options:
+ *
+ * - `store`: a `KeyStore`.
+ * - `encryptionSecrets`: random strings of at least 32 characters. The
+ *   first encrypts new keys, and any of them can decrypt. To change it, put
+ *   the new one first and keep the old one until the keys it encrypted are gone.
+ * - `algorithms`: default RS256, which every OpenID client supports. The
+ *   first is used unless a client asks for another.
+ * - `rotateSeconds`: default 90 days. `publishSeconds`: default one day.
+ * - `retainSeconds`: default one day. Must exceed the longest token lifetime.
+ * - `refreshSeconds`: how long keys are kept in memory, and so how long
+ *   another server may go on using a key you revoked. Default 60.
+ */
+export class KeyRing {
+    list<string> algorithms;
+    int rotateSeconds;
+    int publishSeconds;
+    int retainSeconds;
+    int refreshSeconds;
+    callable clock;
+    KeyStore _store;
+    list<bytes> _secrets;
+    /* Holds "cached". Servers that copy everything else for each request still share a store. */
+    store.Store _shared;
+    sync.Mutex _loading;
+
+    func KeyRing(dict<string, any> opts) {
+        support.checkOptions("KeyRing", opts, [
+            "store",
+            "encryptionSecrets",
+            "algorithms",
+            "rotateSeconds",
+            "publishSeconds",
+            "retainSeconds",
+            "refreshSeconds",
+            "clock",
+        ]);
+        let records = opts["store"] ?? null;
+        if (!(records instanceof KeyStore)) {
+            throw ValueError("KeyRing: store must be a KeyStore");
+        }
+        this._store = records as KeyStore;
+        this._secrets = [];
+        for (secret in support.stringsOption("KeyRing", opts, "encryptionSecrets", [])) {
+            if (secret.length() < MIN_SECRET) {
+                throw ValueError("KeyRing: encryptionSecrets need at least ${MIN_SECRET} characters each");
+            }
+            this._secrets.push(support.sha256("geboidc signing keys\n" + secret));
+        }
+        if (this._secrets.isEmpty()) {
+            throw ValueError("KeyRing: encryptionSecrets is required");
+        }
+        this.algorithms = support.stringsOption("KeyRing", opts, "algorithms", ["RS256"]);
+        if (this.algorithms.isEmpty()) {
+            throw ValueError("KeyRing: algorithms must not be empty");
+        }
+        for (alg in this.algorithms) {
+            if (!jwt.PUBLIC_KEY_ALGS.contains(alg)) {
+                throw ValueError("KeyRing: ${alg} is not supported (allowed: ${jwt.PUBLIC_KEY_ALGS.join(", ")})");
+            }
+        }
+        this.refreshSeconds = support.intOption("KeyRing", opts, "refreshSeconds", 60, 1);
+        /* Half for other servers to notice a new key, half for clients to. */
+        this.publishSeconds = support.intOption(
+            "KeyRing",
+            opts,
+            "publishSeconds",
+            86400,
+            2 * this.refreshSeconds
+        );
+        this.rotateSeconds = support.intOption(
+            "KeyRing",
+            opts,
+            "rotateSeconds",
+            90 * 86400,
+            2 * this.publishSeconds
+        );
+        this.retainSeconds = support.intOption("KeyRing", opts, "retainSeconds", 86400, 1);
+        this.clock = support.clockOption("KeyRing", opts);
+        this._shared = store.Store();
+        this._loading = sync.Mutex();
+    }
+
+    func now(): int {
+        return (this.clock)() as int;
+    }
+
+    /** How long clients may cache `jwks`, for its Cache-Control header. */
+    func cacheSeconds(): int {
+        int half = this.publishSeconds // 2;
+        return half < 3600 ? half : 3600;
+    }
+
+    /** The public keys, for the address in `jwks_uri`. */
+    func jwks(): dict<string, any> {
+        list<any> out = [];
+        for (key in this._keys(this.now())) {
+            out.push(key["public"]);
+        }
+        return {"keys": out};
+    }
+
+    /** Signs a token. `kind` becomes its `typ`, such as "at+jwt". */
+    func sign(dict<string, any> claims, string kind = "JWT", string algorithm = ""): string {
+        string alg = algorithm.isEmpty() ? this.algorithms[0] : algorithm;
+        if (!this.algorithms.contains(alg)) {
+            throw ValueError("KeyRing: ${alg} is not one of this provider's algorithms");
+        }
+        int now = this.now();
+        let key = signer(this._keys(now), alg, now) as dict<string, any>;
+        return crypt.jwtSign(claims, key["pem"], {"alg": alg, "kid": key["kid"], "typ": kind});
+    }
+
+    /**
+     * Withdraws a key that may have leaked, replacing it at once if it was in
+     * use. Tokens it signed stop working wherever the key set is fetched
+     * again, which can take as long as clients cache it.
+     */
+    func revoke(string kid): void {
+        this._loading.lock();
+        defer this._loading.unlock();
+        this._store.remove(kid);
+        this._load(this.now());
+    }
+
+    /* Every published key, decrypted, with at least one that can sign for each algorithm. */
+    func _keys(int now): list<any> {
+        let found = this._cached(now);
+        if (found != null) {
+            return found;
+        }
+        this._loading.lock();
+        defer this._loading.unlock();
+        return this._cached(now) ?? this._load(now);
+    }
+
+    func _cached(int now): ?list<any> {
+        let cached = this._shared.get("cached");
+        if (cached == null || now - (cached["readAt"] as int) >= this.refreshSeconds) {
+            return null;
+        }
+        return cached["keys"] as list<any>;
+    }
+
+    /* Reads the store, adding and dropping keys as their times come. Called with `_loading` held. */
+    func _load(int now): list<any> {
+        let keys = this._read();
+        bool complete = true;
+        for (alg in this.algorithms) {
+            let mine = ofAlgorithm(keys, alg);
+            let current = signer(mine, alg, now);
+            bool waiting = mine.any(func(any key): bool { return (key["activeAt"] as int) > now; });
+            if (current == null) {
+                this._create(mine, alg, now - CLOCK_SKEW);
+                complete = false;
+            } else if (!waiting && now >= (current["activeAt"] as int) + this.rotateSeconds - this.publishSeconds) {
+                this._create(mine, alg, now + this.publishSeconds);
+                complete = false;
+            }
+        }
+        if (!complete) {
+            /* Another server may have taken the slot first, so use what was saved, not what was made here. */
+            keys = this._read();
+        }
+        for (alg in this.algorithms) {
+            if (signer(keys, alg, now) == null) {
+                throw RuntimeError("KeyRing: no ${alg} key could be saved; check the KeyStore");
+            }
+        }
+        list<any> published = [];
+        for (key in keys) {
+            if (this._isExpired(keys, key, now)) {
+                this._store.remove(key["kid"] as string);
+            } else {
+                published.push(key);
+            }
+        }
+        let frozen = freeze.deep(published);
+        this._shared.set("cached", freeze.deep({"keys": frozen, "readAt": now}));
+        return frozen;
+    }
+
+    /* Whether the key was replaced so long ago that no token it signed is still valid. */
+    func _isExpired(list<any> keys, any key, int now): bool {
+        return ofAlgorithm(keys, key["alg"] as string).any(func(any next): bool {
+            return (next["activeAt"] as int) > (key["activeAt"] as int) && (next["activeAt"] as int) + this.retainSeconds <= now;
+        });
+    }
+
+    func _read(): list<any> {
+        list<any> out = [];
+        for (record in this._store.keys()) {
+            string pem = this._decrypt(record);
+            out.push({
+                "slot": record["slot"],
+                "kid": record["kid"],
+                "alg": record["alg"],
+                "activeAt": record["activeAt"],
+                "pem": pem,
+                "public": crypt.jwk(pem, {"alg": record["alg"], "kid": record["kid"]}),
+            });
+        }
+        return out.sortBy(func(any key): any { return key["activeAt"]; });
+    }
+
+    func _create(list<any> existing, string alg, int activeAt): void {
+        int last = 0;
+        for (key in existing) {
+            int number = (key["slot"] as string).split(":")[1].toInt();
+            last = number > last ? number : last;
+        }
+        string pem = newKey(alg);
+        dict<string, any> record = {
+            "slot": "${alg}:${last + 1}",
+            "kid": crypt.jwk(pem)["kid"],
+            "alg": alg,
+            "activeAt": activeAt,
+        };
+        let sealed = crypt.aesEncrypt(this._secrets[0], pem, label(record));
+        record["privateKey"] = bytes.toBase64Url(sealed["nonce"]) + "." + bytes.toBase64Url(sealed["ciphertext"]);
+        this._store.add(record);
+    }
+
+    func _decrypt(dict<string, any> record): string {
+        list<string> parts = (record["privateKey"] as string).split(".");
+        for (secret in this._secrets) {
+            try {
+                return crypt.aesDecrypt(secret, bytes.fromBase64Url(parts[0]), bytes.fromBase64Url(parts[1]), label(record)).toString();
+            } catch (Error e) {
+                /* Another secret may fit. */
+            }
+        }
+        /* Not replaced by a new key: that would hide a wrong secret and sign everyone out. */
+        throw RuntimeError("KeyRing: signing key ${record["kid"]} cannot be decrypted; check encryptionSecrets");
+    }
+}
+
+/* Ties the encrypted key to its details, so that nobody with only the database can swap or extend keys. */
+func label(dict<string, any> record): bytes {
+    return bytes.fromString(
+        "${record["slot"]}\n${record["kid"]}\n${record["alg"]}\n${record["activeAt"]}"
+    );
+}
+
+func ofAlgorithm(list<any> keys, string alg): list<any> {
+    return keys.filter(func(any key): bool { return key["alg"] == alg; });
+}
+
+/* The newest key whose time has come. `keys` is sorted by `activeAt`. */
+func signer(list<any> keys, string alg, int now): ?dict<string, any> {
+    ?dict<string, any> found = null;
+    for (key in keys) {
+        if (key["alg"] == alg && (key["activeAt"] as int) <= now) {
+            found = key as dict<string, any>;
+        }
+    }
+    return found;
+}
+
+func newKey(string alg): string {
+    if (alg == "EdDSA") {
+        return crypt.generateEd25519Key();
+    }
+    return CURVES.contains(alg) ? crypt.generateEcKey(CURVES[alg]) : crypt.generateRsaKey();
+}

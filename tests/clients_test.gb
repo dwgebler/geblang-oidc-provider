@@ -1,0 +1,228 @@
+import crypt;
+import geboidc.clients as clients;
+import json;
+import test;
+
+const string SECRET = "a-secret-that-is-long-enough-0123456789";
+const list<string> CALLBACK = ["https://app.example/callback"];
+
+class ClientsTest extends test.Test {
+    func client(dict<string, any> extra = {}): clients.Client {
+        dict<string, any> opts = {
+            "id": "app",
+            "authMethod": "none",
+            "redirectUris": CALLBACK,
+        };
+        for (name, value in extra) {
+            opts[name] = value;
+        }
+        return clients.Client(opts);
+    }
+
+    func refuses(string message, dict<string, any> extra): void {
+        this.assertThrowsOf(func(): void {
+            this.client(extra);
+        }, "ValueError", message);
+    }
+
+    @test
+    func redirectAddressesMatchExactly(): void {
+        let c = this.client({
+            "redirectUris": [
+                "https://app.example/callback",
+                "http://127.0.0.1:8000/cb?x=1",
+                "http://localhost/cb",
+                "http://[::1]/cb",
+                "com.example.app:/cb",
+            ],
+        });
+        for (address in [
+            "https://app.example/callback",
+            "http://127.0.0.1:8000/cb?x=1",
+            "http://127.0.0.1:51004/cb?x=1",
+            "http://127.0.0.1/cb?x=1",
+            "http://localhost:3000/cb",
+            "http://[::1]:3000/cb",
+            "com.example.app:/cb",
+        ]) {
+            this.assertEquals(
+                "allowed " + address,
+                (c.allowsRedirect(address) ? "allowed " : "refused ") + address
+            );
+        }
+        for (address in [
+            "",
+            "https://app.example/callback/",
+            "https://app.example/callback?x=1",
+            "https://app.example:8443/callback",
+            "https://APP.example/callback",
+            "http://app.example/callback",
+            "http://127.0.0.1:51004/cb",
+            "http://127.0.0.1:51004/cb?x=1#y",
+            "http://127.0.0.1:51004/other?x=1",
+            "https://127.0.0.1:51004/cb?x=1",
+            "http://127.0.0.1:80@evil.example/cb?x=1",
+            "http://127.0.0.1.evil.example/cb?x=1",
+            "http://127.0.0.1:/cb?x=1",
+            "http://localhost:3000/cb\n",
+            "http://localhost:3000\\@evil.example/cb",
+            "http://127.0.0.1/cb",
+            "com.example.app:/cb2",
+        ]) {
+            this.assertEquals(
+                "refused " + address,
+                (c.allowsRedirect(address) ? "allowed " : "refused ") + address
+            );
+        }
+    }
+
+    @test
+    func unsafeRedirectAddressesCannotBeRegistered(): void {
+        for (address in [
+            "http://app.example/cb",
+            "https://user@app.example/cb",
+            "https://app.example/cb#x",
+            "https://app.example/a b",
+            "https://app.example\\@evil.example/",
+            "https://*.example/cb\n",
+            "https://*/cb",
+            "/cb",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "myapp:/cb",
+            "",
+        ]) {
+            this.refuses("cannot be a redirect address", {"redirectUris": [address]});
+            this.refuses("cannot be a redirect address", {"postLogoutRedirectUris": [address]});
+        }
+    }
+
+    @test
+    func logoutAddressesHaveTheirOwnList(): void {
+        let c = this.client({"postLogoutRedirectUris": ["http://localhost:1/bye"]});
+        this.assertTrue(c.allowsPostLogoutRedirect("http://localhost:1/bye"));
+        this.assertFalse(c.allowsPostLogoutRedirect("http://localhost:2/bye"));
+        this.assertFalse(c.allowsPostLogoutRedirect(CALLBACK[0]));
+        this.refuses("must be an https URL", {"backchannelLogoutUri": "http://app.example/x"});
+    }
+
+    @test
+    func secretsAreKeptAsHashes(): void {
+        string next = clients.newSecret();
+        let c = this.client({
+            "authMethod": "client_secret_basic",
+            "secret": SECRET,
+            "secretHashes": [clients.hashSecret(next)],
+        });
+        this.assertTrue(c.checkSecret(SECRET));
+        this.assertTrue(c.checkSecret(next));
+        this.assertFalse(c.checkSecret(SECRET + "x"));
+        this.assertFalse(c.checkSecret(""));
+        this.assertFalse(c.checkSecret(c.secretHashes[0]));
+        this.assertFalse(json.stringify(c.toDict()).contains(SECRET));
+        this.assertFalse(this.client().checkSecret(""));
+    }
+
+    @test
+    func credentialsMustFitTheMethod(): void {
+        let keys = {"keys": [crypt.jwk(crypt.generateEcKey())]};
+        this.refuses("authMethod is required", {"authMethod": null});
+        this.refuses("authMethod cannot be", {"authMethod": "tls_client_auth"});
+        this.refuses("needs a secret", {"authMethod": "client_secret_post"});
+        this.refuses("does not use a secret", {"secret": SECRET});
+        this.refuses("at least 32", {"authMethod": "client_secret_basic", "secret": "short"});
+        this.refuses("must come from hashSecret", {
+            "authMethod": "client_secret_basic",
+            "secretHashes": [SECRET],
+        });
+        this.refuses("needs either", {"authMethod": "private_key_jwt"});
+        this.refuses("needs either", {
+            "authMethod": "private_key_jwt",
+            "jwks": keys,
+            "jwksUri": "https://app.example/keys",
+        });
+        this.refuses("does not use keys", {"jwks": keys});
+        this.refuses("must be an https URL", {
+            "authMethod": "private_key_jwt",
+            "jwksUri": "http://app.example/keys",
+        });
+        this.assertFalse(this.client({"authMethod": "private_key_jwt", "jwks": keys}).isPublic());
+    }
+
+    @test
+    func onlyPublicKeysAreAccepted(): void {
+        let private = crypt.jwk(crypt.generateEcKey());
+        private["d"] = "x";
+        for (key in [private, {"kty": "oct", "k": "x"}, "text"]) {
+            this.refuses("public keys only", {
+                "authMethod": "private_key_jwt",
+                "jwks": {"keys": [key]},
+            });
+        }
+        this.refuses("list of keys", {"authMethod": "private_key_jwt", "jwks": {"keys": []}});
+    }
+
+    @test
+    func grantsAndScopesAreChecked(): void {
+        this.refuses("needs redirectUris", {"redirectUris": []});
+        this.refuses("grants cannot be", {"grants": ["password"]});
+        this.refuses("can prove who it is", {"grants": ["client_credentials"]});
+        this.refuses("not a valid scope", {"scopes": ["open id"]});
+        this.refuses("resource must be", {"resources": ["api"]});
+        this.refuses("accessTokens cannot be", {"accessTokens": "saml"});
+        this.refuses("idTokenAlg cannot be", {"idTokenAlg": "none"});
+        this.refuses("unknown option", {"redirectUri": CALLBACK[0]});
+        this.refuses("printable ASCII", {"id": "my app"});
+        let device = this.client({"grants": [clients.DEVICE_GRANT], "redirectUris": []});
+        this.assertFalse(device.allowsRedirect(CALLBACK[0]));
+    }
+
+    /* Another program could listen on the same local port or claim the same scheme. */
+    @test
+    func onlyYourOwnAppsSkipConsent(): void {
+        this.assertTrue(this.client({"skipConsent": true}).skipConsent);
+        this.refuses("skipConsent needs https", {
+            "skipConsent": true,
+            "redirectUris": ["http://localhost/cb"],
+        });
+        this.refuses("skipConsent needs https", {
+            "skipConsent": true,
+            "redirectUris": ["com.example.app:/cb"],
+        });
+        this.refuses("skipConsent needs a registered", {"skipConsent": true, "registered": false});
+        this.refuses("cannot have a secret", {
+            "registered": false,
+            "authMethod": "client_secret_basic",
+            "secret": SECRET,
+        });
+        this.assertFalse(this.client({"registered": false}).registered);
+    }
+
+    @test
+    func clientsSurviveStorage(): void {
+        let c = this.client({
+            "name": "App",
+            "authMethod": "private_key_jwt",
+            "jwks": {"keys": [crypt.jwk(crypt.generateEcKey())]},
+            "grants": ["authorization_code", "refresh_token"],
+            "scopes": ["openid", "email"],
+            "resources": ["https://api.example"],
+            "accessTokens": "opaque",
+            "idTokenAlg": "ES256",
+            "skipConsent": true,
+        });
+        let stored = json.parse(json.stringify(c.toDict())) as dict<string, any>;
+        this.assertEquals(c.toDict(), clients.Client(stored).toDict());
+        this.assertEquals(17 - 1, stored.length());
+    }
+
+    @test
+    func listedClientsAreFoundById(): void {
+        let list = clients.ClientList([this.client()]);
+        this.assertEquals("app", list.find("app").id);
+        this.assertTrue(list.find("App") == null);
+        this.assertThrowsOf(func(): void {
+            clients.ClientList([this.client(), this.client()]);
+        }, "ValueError", "listed twice");
+    }
+}

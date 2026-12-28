@@ -1,0 +1,121 @@
+module geboidc.provider;
+import gebauth.jwt as jwt;
+import gebauth.support as support;
+import geboidc.clients as clients;
+import geboidc.keys as keys;
+
+const dict<string, string> PATHS = {
+    "authorize": "/oauth2/authorize",
+    "token": "/oauth2/token",
+    "jwks": "/oauth2/jwks",
+};
+
+/**
+ * An OpenID Connect provider. Options:
+ *
+ * - `issuer`: its address, such as "https://id.example.com". Every token and
+ *   client names it, so it cannot change later.
+ * - `clients`: a `ClientStore`. `keys`: a `KeyRing`.
+ * - `scopes`: what clients may be allowed to ask for. "openid" is always included.
+ * - `paths`: where you serve `authorize`, `token` and `jwks`, after the issuer.
+ */
+export class Provider {
+    string issuer;
+    clients.ClientStore clients;
+    keys.KeyRing keys;
+    list<string> scopes;
+    dict<string, string> paths;
+
+    func Provider(dict<string, any> opts) {
+        support.checkOptions("Provider", opts, ["issuer", "clients", "keys", "scopes", "paths"]);
+        this.issuer = support.requireSecureUrl(
+            "Provider: issuer",
+            support.requiredOption("Provider", opts, "issuer")
+        );
+        if (!this.issuer.matchesRegex("^https?://[a-z0-9.:\\[\\]-]+(/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*$")) {
+            throw ValueError("Provider: issuer must be a plain lowercase address without a query or a slash at the end");
+        }
+        let known = opts["clients"] ?? null;
+        if (!(known instanceof clients.ClientStore)) {
+            throw ValueError("Provider: clients must be a ClientStore");
+        }
+        this.clients = known as clients.ClientStore;
+        let ring = opts["keys"] ?? null;
+        if (!(ring instanceof keys.KeyRing)) {
+            throw ValueError("Provider: keys must be a KeyRing");
+        }
+        this.keys = ring as keys.KeyRing;
+        this.scopes = support.stringsOption("Provider", opts, "scopes", []);
+        for (scope in this.scopes) {
+            clients.requireScope("Provider", scope);
+        }
+        if (!this.scopes.contains("openid")) {
+            this.scopes.prepend("openid");
+        }
+        this.paths = PATHS.copy();
+        let chosen = support.dictOption("Provider", opts, "paths");
+        support.checkOptions("Provider: paths", chosen, PATHS.keys());
+        for (name in chosen.keys()) {
+            string path = support.requiredOption("Provider: paths", chosen, name);
+            if (!path.matchesRegex("^(/[A-Za-z0-9._~-]+)+$")) {
+                throw ValueError("Provider: paths: ${name} must be a path such as /oauth2/${name}");
+            }
+            this.paths[name] = path;
+        }
+    }
+
+    /** The full address of an endpoint, such as "token". */
+    func address(string name): string {
+        return this.issuer + this.paths[name];
+    }
+
+    /** The client with exactly this id, or null. */
+    func client(string id): ?clients.Client {
+        let found = this.clients.find(id);
+        /* Some databases ignore case or spaces at the end when they compare. */
+        if (found == null || found.id != id) {
+            return null;
+        }
+        if (!found.idTokenAlg.isEmpty() && !this.keys.algorithms.contains(found.idTokenAlg)) {
+            throw RuntimeError("Provider: client ${id} needs ${found.idTokenAlg}, which is not one of the KeyRing's algorithms");
+        }
+        return found;
+    }
+
+    /**
+     * The paths to serve `metadata` at, from the root of the host. With a
+     * path in the issuer there are three, because the standards disagree on
+     * where it goes.
+     */
+    func metadataPaths(): list<string> {
+        string path = this.issuer.replaceRegex("^https?://[^/]+", "");
+        string openid = "/.well-known/openid-configuration";
+        list<string> out = [path + openid, "/.well-known/oauth-authorization-server" + path];
+        if (!path.isEmpty()) {
+            out.push(openid + path);
+        }
+        return out;
+    }
+
+    /** What clients need to know, for OpenID Connect Discovery and RFC 8414 alike. */
+    func metadata(): dict<string, any> {
+        return {
+            "issuer": this.issuer,
+            "authorization_endpoint": this.address("authorize"),
+            "token_endpoint": this.address("token"),
+            "jwks_uri": this.address("jwks"),
+            "scopes_supported": this.scopes.copy(),
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": clients.AUTH_METHODS.copy(),
+            "token_endpoint_auth_signing_alg_values_supported": jwt.PUBLIC_KEY_ALGS.copy(),
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": this.keys.algorithms.copy(),
+            "authorization_response_iss_parameter_supported": true,
+            /* Clients assume true when this is missing. */
+            "request_uri_parameter_supported": false,
+        };
+    }
+}

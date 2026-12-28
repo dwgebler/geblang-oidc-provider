@@ -1,0 +1,275 @@
+import async;
+import crypt;
+import geboidc.keys as keys;
+import test;
+
+const int START = 1800000000;
+const int DAY = 86400;
+const string SECRET = "an-encryption-secret-for-tests-0123456789";
+
+/* Lets another server act just before this one saves a key. */
+class Contested implements keys.KeyStore {
+    keys.MemoryKeyStore inner;
+    ?callable first = null;
+
+    func Contested() {
+        this.inner = keys.MemoryKeyStore();
+    }
+
+    func keys(): list<dict<string, any>> {
+        return this.inner.keys();
+    }
+
+    func add(dict<string, any> record): bool {
+        let act = this.first;
+        this.first = null;
+        if (act != null) {
+            async.call(act as callable);
+        }
+        return this.inner.add(record);
+    }
+
+    func remove(string kid): void {
+        this.inner.remove(kid);
+    }
+}
+
+class Full extends Contested {
+    func Full() {
+        parent();
+    }
+
+    func add(dict<string, any> record): bool {
+        return false;
+    }
+}
+
+class KeysTest extends test.Test {
+    int now = START;
+
+    func ring(any store, dict<string, any> extra = {}): keys.KeyRing {
+        dict<string, any> opts = {
+            "store": store,
+            "encryptionSecrets": [SECRET],
+            "algorithms": ["ES256"],
+            "clock": func(): int { return this.now; },
+        };
+        for (name, value in extra) {
+            opts[name] = value;
+        }
+        return keys.KeyRing(opts);
+    }
+
+    func signedWith(keys.KeyRing ring): string {
+        return crypt.jwtDecode(ring.sign({"sub": "ada"}))["header"]["kid"] as string;
+    }
+
+    func published(keys.KeyRing ring): list<string> {
+        return [key["kid"] as string for key in ring.jwks()["keys"] as list<any>];
+    }
+
+    @test
+    func everyAlgorithmSigns(): void {
+        let algs = [
+            "RS256",
+            "RS384",
+            "RS512",
+            "PS256",
+            "PS384",
+            "PS512",
+            "ES256",
+            "ES384",
+            "ES512",
+            "EdDSA",
+        ];
+        let ring = this.ring(keys.MemoryKeyStore(), {"algorithms": algs});
+        let set = ring.jwks();
+        this.assertEquals(10, (set["keys"] as list<any>).length());
+        for (alg in algs) {
+            string token = ring.sign({"sub": "ada"}, "at+jwt", alg);
+            let head = crypt.jwtDecode(token)["header"];
+            this.assertEquals(alg, head["alg"]);
+            this.assertEquals("at+jwt", head["typ"]);
+            this.assertEquals("ada", crypt.jwtVerify(token, set)["sub"]);
+        }
+        this.assertThrowsOf(func(): void {
+            this.ring(keys.MemoryKeyStore()).sign({}, "JWT", "RS256");
+        }, "ValueError", "not one of");
+    }
+
+    @test
+    func onlyPublicPartsArePublished(): void {
+        let ring = this.ring(keys.MemoryKeyStore(), {"algorithms": ["RS256", "ES256", "EdDSA"]});
+        for (key in ring.jwks()["keys"] as list<any>) {
+            for (name in ["d", "p", "q", "dp", "dq", "qi", "pem", "privateKey"]) {
+                this.assertFalse((key as dict<string, any>).contains(name));
+            }
+        }
+    }
+
+    @test
+    func aKeyIsPublishedBeforeAndAfterItSigns(): void {
+        /* When the first key is dated from. */
+        int base = START - 60;
+        let store = keys.MemoryKeyStore();
+        let ring = this.ring(store);
+        string first = this.signedWith(ring);
+        this.assertEquals([first], this.published(ring));
+        this.now = base + 89 * DAY - 1;
+        this.assertEquals([first], this.published(ring));
+        this.now = base + 89 * DAY + 60;
+        let both = this.published(ring);
+        this.assertEquals(2, both.length());
+        this.assertEquals(first, this.signedWith(ring));
+        string second = both[1];
+        /* The successor takes over on time even when nothing is read again. */
+        this.now = base + 90 * DAY + 59;
+        this.assertEquals(first, this.signedWith(ring));
+        this.now = base + 90 * DAY + 60;
+        this.assertEquals(second, this.signedWith(ring));
+        this.now = base + 91 * DAY + 59;
+        this.assertEquals([first, second], this.published(ring));
+        this.now = base + 91 * DAY + 120;
+        this.assertEquals([second], this.published(ring));
+        this.assertEquals(1, store.keys().length());
+    }
+
+    @test
+    func serversWithSlowerClocksUseTheSameKey(): void {
+        let store = keys.MemoryKeyStore();
+        let ring = this.ring(store);
+        string kid = this.signedWith(ring);
+        this.now -= 5;
+        this.assertEquals(kid, this.signedWith(ring));
+        this.assertEquals(kid, this.signedWith(this.ring(store)));
+        this.assertEquals(1, store.keys().length());
+    }
+
+    @test
+    func anIdleProviderStillPublishesFirst(): void {
+        let ring = this.ring(keys.MemoryKeyStore());
+        string first = this.signedWith(ring);
+        this.now = START + 400 * DAY;
+        this.assertEquals(first, this.signedWith(ring));
+        this.assertEquals(2, this.published(ring).length());
+    }
+
+    @test
+    func serversShareOneNewKey(): void {
+        let store = Contested();
+        let a = this.ring(store);
+        let b = this.ring(store);
+        store.first = func(): void {
+            b.jwks();
+        };
+        this.assertEquals(this.signedWith(a), this.signedWith(b));
+        this.assertEquals(1, store.keys().length());
+        this.now = START + 89 * DAY;
+        store.first = func(): void {
+            b.jwks();
+        };
+        this.assertEquals(this.published(a), this.published(b));
+        this.assertEquals(2, store.keys().length());
+    }
+
+    @test
+    func requestsAtOnceShareOneNewKey(): void {
+        let store = keys.MemoryKeyStore();
+        let ring = this.ring(store);
+        list<any> waiting = [];
+        for (i in 1..8) {
+            waiting.push(async.run(func(): any { return this.signedWith(ring); }));
+        }
+        string kid = this.signedWith(ring);
+        for (task in waiting) {
+            this.assertEquals(kid, async.await(task));
+        }
+        this.assertEquals(1, store.keys().length());
+    }
+
+    @test
+    func aRevokedKeyIsReplacedAtOnce(): void {
+        let store = keys.MemoryKeyStore();
+        let ring = this.ring(store);
+        let other = this.ring(store);
+        string leaked = this.signedWith(ring);
+        this.assertEquals(leaked, this.signedWith(other));
+        ring.revoke(leaked);
+        this.assertFalse(this.published(ring).contains(leaked));
+        this.assertNotEquals(leaked, this.signedWith(ring));
+        this.now += 60;
+        this.assertEquals(this.signedWith(ring), this.signedWith(other));
+        this.assertFalse(this.published(other).contains(leaked));
+    }
+
+    @test
+    func revokingWhileASuccessorWaitsKeepsTheSuccessorWaiting(): void {
+        let ring = this.ring(keys.MemoryKeyStore());
+        string leaked = this.signedWith(ring);
+        this.now = START + 89 * DAY;
+        string next = this.published(ring)[1];
+        ring.revoke(leaked);
+        this.assertFalse([leaked, next].contains(this.signedWith(ring)));
+        this.now += DAY;
+        this.assertEquals(next, this.signedWith(ring));
+    }
+
+    @test
+    func storedKeysAreEncrypted(): void {
+        let store = keys.MemoryKeyStore();
+        string kid = this.signedWith(this.ring(store));
+        this.assertFalse("${store.keys()}".contains("PRIVATE"));
+        /* A new secret is added in front of the old one. */
+        let both = this.ring(store, {"encryptionSecrets": [SECRET + "-new", SECRET]});
+        this.assertEquals(kid, this.signedWith(both));
+        this.assertThrowsOf(func(): void {
+            this.ring(store, {"encryptionSecrets": [SECRET + "-new"]}).jwks();
+        }, "RuntimeError", "cannot be decrypted");
+        this.assertEquals(1, store.keys().length());
+    }
+
+    @test
+    func storedDetailsCannotBeChanged(): void {
+        for (name, value in {"kid": "other", "alg": "ES384", "slot": "ES256:7", "activeAt": START - 5}) {
+            let store = keys.MemoryKeyStore();
+            this.ring(store).jwks();
+            let record = store.keys()[0].copy();
+            store.remove(record["kid"] as string);
+            record[name] = value;
+            store.add(record);
+            this.assertThrowsOf(func(): void {
+                this.ring(store).jwks();
+            }, "RuntimeError", "cannot be decrypted");
+        }
+    }
+
+    @test
+    func aStoreThatSavesNothingIsReported(): void {
+        this.assertThrowsOf(func(): void {
+            this.ring(Full()).jwks();
+        }, "RuntimeError", "could be saved");
+    }
+
+    @test
+    func optionsAreChecked(): void {
+        let store = keys.MemoryKeyStore();
+        for (message, extra in {
+            "encryptionSecrets is required": {"encryptionSecrets": []},
+            "at least 32": {"encryptionSecrets": ["short"]},
+            "HS256 is not supported": {"algorithms": ["HS256"]},
+            "algorithms must not": {"algorithms": []},
+            "publishSeconds must": {"publishSeconds": 119},
+            "rotateSeconds must": {"rotateSeconds": DAY},
+            "unknown option": {"rotate": 1},
+        }) {
+            this.assertThrowsOf(func(): void {
+                this.ring(store, extra);
+            }, "ValueError", message);
+        }
+        this.assertThrowsOf(func(): void {
+            this.ring(null);
+        }, "ValueError", "store must be");
+        this.assertEquals(3600, this.ring(store).cacheSeconds());
+        this.assertEquals(100, this.ring(store, {"publishSeconds": 200}).cacheSeconds());
+    }
+}

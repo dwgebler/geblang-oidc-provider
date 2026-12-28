@@ -1,0 +1,147 @@
+module sql_store;
+import db;
+import geboidc.grants as grants;
+import geboidc.keys as keys;
+
+/*
+ * Keeps keys, codes and tokens in SQLite, PostgreSQL or MySQL. Copy it into
+ * your app. Call `use` and `end` outside a transaction that may be rolled
+ * back: a code must stay used even when the request fails.
+ */
+
+const list<string> TABLES = [
+    "CREATE TABLE IF NOT EXISTS oidc_keys (slot VARCHAR(64) NOT NULL PRIMARY KEY, kid VARCHAR(255) NOT NULL, alg VARCHAR(16) NOT NULL, active_at BIGINT NOT NULL, private_key TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS oidc_grants (id VARCHAR(64) NOT NULL PRIMARY KEY, client_id TEXT NOT NULL, subject VARCHAR(255) NOT NULL, session_id VARCHAR(64) NOT NULL, is_offline INT NOT NULL, created_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS oidc_tokens (token_key VARCHAR(64) NOT NULL PRIMARY KEY, kind VARCHAR(32) NOT NULL, grant_id VARCHAR(64) NOT NULL, data TEXT NOT NULL, is_used INT NOT NULL, expires_at BIGINT NOT NULL)",
+];
+
+/** Creates the tables. Add indexes on `oidc_grants.subject`, `oidc_tokens.grant_id` and `oidc_tokens.expires_at`. */
+export func install(db.Connection conn): void {
+    for (sql in TABLES) {
+        conn.exec(sql);
+    }
+}
+
+/* False when the row exists already. Any other failure is thrown. */
+func insert(db.Connection conn, string sql, list<any> values, string exists): bool {
+    try {
+        conn.exec(sql, ...values);
+        return true;
+    } catch (Error e) {
+        if (conn.query(exists, values[0]).all().isEmpty()) {
+            throw e;
+        }
+        return false;
+    }
+}
+
+export class SqlKeyStore implements keys.KeyStore {
+    db.Connection conn;
+
+    func SqlKeyStore(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func keys(): list<dict<string, any>> {
+        return [{
+            "slot": row["slot"],
+            "kid": row["kid"],
+            "alg": row["alg"],
+            "activeAt": row["active_at"],
+            "privateKey": row["private_key"],
+        } for row in this.conn.query("SELECT slot, kid, alg, active_at, private_key FROM oidc_keys").all()];
+    }
+
+    func add(dict<string, any> record): bool {
+        return insert(
+            this.conn,
+            "INSERT INTO oidc_keys (slot, kid, alg, active_at, private_key) VALUES (?, ?, ?, ?, ?)",
+            [record["slot"], record["kid"], record["alg"], record["activeAt"], record["privateKey"]],
+            "SELECT slot FROM oidc_keys WHERE slot = ?"
+        );
+    }
+
+    func remove(string kid): void {
+        this.conn.exec("DELETE FROM oidc_keys WHERE kid = ?", kid);
+    }
+}
+
+export class SqlGrantStore implements grants.GrantStore {
+    db.Connection conn;
+
+    func SqlGrantStore(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func start(dict<string, any> grant): void {
+        this.conn.exec(
+            "INSERT INTO oidc_grants (id, client_id, subject, session_id, is_offline, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            grant["id"],
+            grant["clientId"],
+            grant["subject"],
+            grant["session"],
+            grant["offline"] == true ? 1 : 0,
+            grant["createdAt"]
+        );
+    }
+
+    func save(dict<string, any> token): bool {
+        return insert(
+            this.conn,
+            "INSERT INTO oidc_tokens (token_key, kind, grant_id, data, is_used, expires_at) VALUES (?, ?, ?, ?, 0, ?)",
+            [token["key"], token["kind"], token["grantId"], token["data"], token["expiresAt"]],
+            "SELECT token_key FROM oidc_tokens WHERE token_key = ?"
+        );
+    }
+
+    func find(string kind, string key): ?dict<string, any> {
+        for (row in this.conn.query("SELECT grant_id, data, is_used, expires_at FROM oidc_tokens WHERE token_key = ? AND kind = ?", key, kind).all()) {
+            return {
+                "key": key,
+                "kind": kind,
+                "grantId": row["grant_id"],
+                "data": row["data"],
+                "expiresAt": row["expires_at"],
+                "used": row["is_used"] != 0,
+            };
+        }
+        return null;
+    }
+
+    /* One statement with a condition, so that only one of several requests at once can change the row. */
+    func use(string key): bool {
+        let done = this.conn.exec(
+            "UPDATE oidc_tokens SET is_used = 1 WHERE token_key = ? AND is_used = 0",
+            key
+        );
+        return done["rowsAffected"] == 1;
+    }
+
+    func end(string grantId): void {
+        this.conn.exec("DELETE FROM oidc_grants WHERE id = ?", grantId);
+    }
+
+    func isLive(string grantId): bool {
+        return !this.conn.query("SELECT id FROM oidc_grants WHERE id = ?", grantId).all().isEmpty();
+    }
+
+    /* MySQL ignores case when it compares, so each row is checked again. */
+    func forUser(string subject): list<dict<string, any>> {
+        return [{
+            "id": row["id"],
+            "clientId": row["client_id"],
+            "subject": subject,
+            "session": row["session_id"],
+            "offline": row["is_offline"] != 0,
+            "createdAt": row["created_at"],
+        } for row in this.conn.query("SELECT id, client_id, subject, session_id, is_offline, created_at FROM oidc_grants WHERE subject = ?", subject).all() if row["subject"] == subject];
+    }
+
+    func purge(int time): void {
+        this.conn.exec("DELETE FROM oidc_tokens WHERE expires_at < ?", time);
+        this.conn.exec(
+            "DELETE FROM oidc_grants WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM oidc_tokens WHERE oidc_tokens.grant_id = oidc_grants.id)",
+            time
+        );
+    }
+}

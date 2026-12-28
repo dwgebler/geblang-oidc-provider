@@ -1,5 +1,5 @@
 name: geboidc
-version: 0.0.0
+version: 1.0.0
 source: src
 paths: []
 # Apps supply gebauth themselves: see "Install" in README.md.

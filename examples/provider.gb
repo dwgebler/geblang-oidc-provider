@@ -1,0 +1,343 @@
+import async;
+import crypt;
+import datetime;
+import db;
+import encoding;
+import geboidc.clients as clients;
+import geboidc.errors as errors;
+import geboidc.keys as keys;
+import geboidc.provider as provider;
+import geboidc.requests as requests;
+import http;
+import io;
+import secrets;
+import sql_store;
+import store;
+
+/*
+ * A site that other apps can sign in with. Start it with
+ *
+ *   geblang examples/provider.gb
+ *
+ * and then examples/client.gb, an app that uses it. Sign in as "ada" with the
+ * password "correct horse". Secrets are written here for the example only.
+ */
+
+const string SITE = "http://localhost:8080";
+
+let conn = db.connect("sqlite", "provider.db");
+sql_store.install(conn);
+
+/* The users. A real site has a table. */
+let users = {
+    "ada": {
+        "email": "ada@example.test",
+        "password": crypt.passwordHash("correct horse"),
+    },
+};
+
+let site = provider.Provider({
+    "issuer": SITE,
+    "scopes": ["openid", "email"],
+    "clients": clients.ClientList([
+        clients.Client({
+            "id": "shop",
+            "name": "Example Shop",
+            "authMethod": "client_secret_basic",
+            "secret": "example-only-secret-0123456789abcdef",
+            "redirectUris": ["http://localhost:8081/callback"],
+            "postLogoutRedirectUris": ["http://localhost:8081/"],
+            "backchannelLogoutUri": "http://localhost:8081/signed-out",
+            "grants": ["authorization_code", "refresh_token", clients.DEVICE_GRANT],
+            "scopes": ["openid", "email"],
+        }),
+    ]),
+    "keys": keys.KeyRing({
+        "store": sql_store.SqlKeyStore(conn),
+        "encryptionSecrets": ["example-only-key-secret-0123456789abcdef"],
+    }),
+    "grants": sql_store.SqlGrantStore(conn),
+    "claims": func(string subject, list<string> scopes): any {
+        let user = users[subject] ?? null;
+        if (user == null) {
+            return null;
+        }
+        return scopes.contains("email") ? {"email": user["email"], "email_verified": true} : {};
+    },
+});
+
+/* What the server knows about each browser: `csrf`, and once signed in `user`, `at` and `name`. */
+let sessions = store.Store();
+/* What users agreed to. A real site has a table. */
+let agreed = store.Store();
+
+func cookieOf(http.Request request): string {
+    for (part in ((request.headers["Cookie"] ?? "") as string).split("; ")) {
+        if (part.startsWith("idp=")) {
+            return part.substring(4);
+        }
+    }
+    return "";
+}
+
+func sessionOf(http.Request request): dict<string, any> {
+    return ((sessions.get(cookieOf(request)) ?? {}) as dict<string, any>).copy();
+}
+
+/* Stores the session under a new id. On a real site, which has https, add "; Secure". */
+func keep(http.Request request, http.Response reply, dict<string, any> session): http.Response {
+    sessions.delete(cookieOf(request));
+    string id = secrets.randomHex(32);
+    sessions.set(id, session);
+    return reply.withHeader("Set-Cookie", "idp=${id}; Path=/; HttpOnly; SameSite=Lax");
+}
+
+func signedIn(dict<string, any> session): ?requests.SignIn {
+    return session.contains("user") ? requests.SignIn(session["user"] as string, session["at"] as int, ["pwd"], session["name"] as string) : null;
+}
+
+func esc(any text): string {
+    return encoding.htmlEscape("${text}");
+}
+
+/* No other site may show these pages in a frame, where it could trick users into pressing a button. */
+func page(string title, string body, int status = 200): http.Response {
+    return http.response("<!doctype html><title>${title}</title><h1>${title}</h1>${body}", status).withHeader("Content-Type", "text/html; charset=utf-8").withHeader("X-Frame-Options", "DENY").withHeader(
+        "Cache-Control",
+        "no-store"
+    );
+}
+
+/* Every form carries the session's `csrf` value, so that no other site can send it. */
+func form(dict<string, any> session, string action, string fields): string {
+    return "<form method=post action=${action}><input type=hidden name=csrf value=${session["csrf"]}>${fields}</form>";
+}
+
+const string CHOICE = "<button name=decision value=allow>Allow</button> <button name=decision value=deny>Cancel</button>";
+
+func showForm(http.Request request, string title, dict<string, any> session, string before, string action, string fields): http.Response {
+    session["csrf"] = secrets.randomHex(32);
+    return keep(request, page(title, before + form(session, action, fields)), session);
+}
+
+/* ----- signing in for an app ----- */
+
+func proceed(http.Request request, dict<string, any> session, requests.AuthorizationRequest asked): http.Response {
+    let user = signedIn(session);
+    string choice = "${user?.subject} ${asked.client.id} ${asked.scopes} ${asked.resource}";
+    let step = site.next(asked, user, agreed.has(choice));
+    if (step.kind == "redirect") {
+        return http.redirect(step.address, 303);
+    }
+    session["request"] = asked.toDict();
+    session["choice"] = choice;
+    if (step.kind == "login") {
+        session["back"] = "/continue";
+        return keep(request, http.redirect("/login", 303), session);
+    }
+    return showForm(
+        request,
+        "Allow access",
+        session,
+        "<p><b>${esc(asked.client.name)}</b> asks for: ${esc(asked.scopes.join(", "))}</p><p>You are signed in as ${esc(user?.subject)}.</p>",
+        "/consent",
+        CHOICE
+    );
+}
+
+func saved(dict<string, any> session): requests.AuthorizationRequest {
+    if (!session.contains("request")) {
+        throw errors.OAuthError("invalid_request", "this page has expired; go back to the app and try again");
+    }
+    return site.restore(session["request"] as dict<string, any>);
+}
+
+func consent(http.Request request, dict<string, any> session, dict<string, any> input): http.Response {
+    let asked = saved(session);
+    let user = signedIn(session);
+    if (user == null) {
+        return proceed(request, session, asked);
+    }
+    session.remove("request");
+    if (input["decision"] != "allow") {
+        return keep(request, http.redirect(site.deny(asked), 303), session);
+    }
+    string address = site.approve(asked, user);
+    agreed.set(session["choice"] as string, true);
+    return keep(request, http.redirect(address, 303), session);
+}
+
+func login(http.Request request, dict<string, any> session, dict<string, any> input): http.Response {
+    string name = (input["user"] ?? "") as string;
+    let user = users[name] ?? null;
+    if (user == null || !crypt.passwordVerify((input["password"] ?? "") as string, user["password"] as string)) {
+        return showForm(request, "Sign in", session, "<p>That did not work.</p>", "/login", LOGIN);
+    }
+    if (session["user"] != name) {
+        /* The name lasts until the user signs out, even if they sign in again meanwhile. */
+        endSession(session);
+        session["name"] = secrets.randomHex(16);
+    }
+    session["user"] = name;
+    session["at"] = datetime.nowUnix() as int;
+    string back = (session["back"] ?? "/") as string;
+    session.remove("back");
+    return keep(request, http.redirect(back, 303), session);
+}
+
+const string LOGIN = "<input name=user placeholder=User> <input name=password type=password placeholder=Password> <button>Sign in</button>";
+
+/* ----- devices ----- */
+
+/* On a real site, also limit how often each user and address can try a code. */
+func device(http.Request request, dict<string, any> session, dict<string, any> input): http.Response {
+    let user = signedIn(session);
+    string code = (input["user_code"] ?? "") as string;
+    if (user == null) {
+        session["back"] = "/device?user_code=" + encoding.urlEncode(code);
+        return keep(request, http.redirect("/login", 303), session);
+    }
+    let asked = request.method == "POST" ? site.device(code) : null;
+    if (asked == null) {
+        string field = "<input name=user_code placeholder=Code value=\"${esc(code)}\"> <button>Continue</button>";
+        return showForm(request, "Connect a device", session, "", "/device", field);
+    }
+    if (input["decision"] == null) {
+        string warning = "<p><b>${esc(asked.client.name)}</b> asks for: ${esc(asked.scopes.join(", "))}</p><p>Allow this only if the code is on a device in front of you.</p>";
+        return showForm(
+            request,
+            "Connect a device",
+            session,
+            warning,
+            "/device",
+            "<input type=hidden name=user_code value=\"${esc(code)}\">" + CHOICE
+        );
+    }
+    bool done = input["decision"] == "allow" ? site.approveDevice(code, user) : site.denyDevice(code);
+    return page(
+        "Connect a device",
+        done ? "<p>You can go back to your device.</p>" : "<p>That code has expired.</p>"
+    );
+}
+
+/* ----- signing out ----- */
+
+func endSession(dict<string, any> session): void {
+    let user = signedIn(session);
+    if (user == null) {
+        return;
+    }
+    for (notice in site.signOut(user)) {
+        /* A real site should try again later when this returns false. */
+        async.run(func(): bool { return site.deliver(notice); });
+    }
+}
+
+func logout(http.Request request, dict<string, any> session, dict<string, any> input): http.Response {
+    /* After the confirmation, what the app asked for is in the session. */
+    bool confirmed = request.path == "/logout" && input["decision"] == "allow";
+    let params = (request.path == "/logout" ? session["logout"] ?? {} : input) as dict<string, any>;
+    let asked = site.logout(params, signedIn(session));
+    if (request.path == "/logout" && !confirmed) {
+        return http.redirect("/", 303);
+    }
+    if (asked.confirm && !confirmed) {
+        session["logout"] = params;
+        return showForm(
+            request,
+            "Sign out",
+            session,
+            "<p>Do you want to sign out?</p>",
+            "/logout",
+            CHOICE
+        );
+    }
+    endSession(session);
+    sessions.delete(cookieOf(request));
+    return asked.redirect.isEmpty() ? page("Signed out", "<p>You are signed out.</p>") : http.redirect(asked.redirect, 303);
+}
+
+/* ----- routes ----- */
+
+func home(http.Request request, dict<string, any> session): http.Response {
+    let user = signedIn(session);
+    if (user == null) {
+        return page("Example ID", "<a href=/login>Sign in</a>");
+    }
+    return showForm(
+        request,
+        "Example ID",
+        session,
+        "<p>Signed in as ${esc(user.subject)}</p><p><a href=/device>Connect a device</a></p>",
+        "/logout",
+        "<button name=decision value=allow>Sign out</button>"
+    );
+}
+
+func json(provider.Reply reply): http.Response {
+    let out = http.jsonResponse(reply.body, reply.status);
+    for (name, value in reply.headers) {
+        out = out.withHeader(name, value);
+    }
+    return out;
+}
+
+func handle(http.Request request): http.Response {
+    string path = request.path;
+    if (site.metadataPaths().contains(path)) {
+        return http.jsonResponse(site.metadata());
+    }
+    if (path == "/oauth2/jwks") {
+        return http.jsonResponse(site.keys.jwks()).withHeader(
+            "Cache-Control",
+            "public, max-age=${site.keys.cacheSeconds()}"
+        );
+    }
+    bool post = request.method == "POST";
+    try {
+        let input = provider.parseForm(post ? request.body : request.query);
+        string authorization = (request.headers["Authorization"] ?? "") as string;
+        if (path == "/oauth2/userinfo") {
+            return json(site.userinfo(authorization));
+        }
+        let session = sessionOf(request);
+        /* Apps send users to these two, by GET or POST. */
+        if (path == "/oauth2/authorize") {
+            return proceed(request, session, site.authorize(input));
+        }
+        if (path == "/oauth2/logout") {
+            return logout(request, session, input);
+        }
+        /* From apps. They have no session. */
+        if (path.startsWith("/oauth2/")) {
+            return match ("${request.method} ${path}") {
+                case "POST /oauth2/token" => json(site.token(authorization, input));
+                case "POST /oauth2/revoke" => json(site.revoke(authorization, input));
+                case "POST /oauth2/introspect" => json(site.introspect(authorization, input));
+                case "POST /oauth2/par" => json(site.push(authorization, input));
+                case "POST /oauth2/device_authorization" => json(site.startDevice(authorization, input));
+                default => page("Not found", "", 404);
+            };
+        }
+        /* From our own pages. */
+        if (post && (session["csrf"] == null || input["csrf"] != session["csrf"])) {
+            return page("This page has expired", "<p>Go back and try again.</p>", 403);
+        }
+        return match ("${request.method} ${path}") {
+            case "GET /" => home(request, session);
+            case "GET /continue" => proceed(request, session, saved(session));
+            case "POST /consent" => consent(request, session, input);
+            case "GET /login" => showForm(request, "Sign in", session, "", "/login", LOGIN);
+            case "POST /login" => login(request, session, input);
+            case "GET /device" => device(request, session, input);
+            case "POST /device" => device(request, session, input);
+            case "POST /logout" => logout(request, session, input);
+            default => page("Not found", "", 404);
+        };
+    } catch (errors.OAuthError e) {
+        return e.redirect.isEmpty() ? page("Something went wrong", "<p>${esc(e.message)}</p>", e.status) : http.redirect(e.redirect, 303);
+    }
+}
+
+io.println("Open ${SITE}");
+http.serve("127.0.0.1:8080", handle, {"maxBodyBytes": 65536});
